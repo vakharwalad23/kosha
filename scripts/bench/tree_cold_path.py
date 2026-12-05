@@ -9,6 +9,7 @@ server on an empty cache before each `query` run and read the server's
   load:  index 70% of --docs, flush, full compaction (bootstraps the tree
          when the server runs with KOSHA_VECTOR_TREE=1), then the rest in
          --flushes flushed batches.
+  merge: one tiered compaction pass (merges the small flush segments).
   query: --queries kNN searches (timings on, result cache off); prints
          one JSON line per query with client latency and the timings.
 
@@ -73,6 +74,17 @@ def load(args, dim):
     print(json.dumps({"loaded": args.docs, "flushes": args.flushes}))
 
 
+def merge(args, _dim):
+    t = time.time()
+    out = call(
+        args.host,
+        "/v1/admin/compact-namespace",
+        {"namespace": f"{args.tenant}/{args.namespace}", "mode": "tiered"},
+        args.admin_key,
+    )
+    print(json.dumps({"compaction": out, "s": round(time.time() - t, 2)}))
+
+
 def query(args, dim):
     for q, vector in enumerate(rows(f"{args.data}/queries.f32", dim, args.query_offset, args.queries)):
         body = {
@@ -100,7 +112,7 @@ def query(args, dim):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("phase", choices=["load", "query"])
+    ap.add_argument("phase", choices=["load", "merge", "query"])
     ap.add_argument("--host", default="http://server:8080")
     ap.add_argument("--data", required=True)
     ap.add_argument("--namespace", default="tree-cold")
@@ -115,7 +127,7 @@ def main():
     args = ap.parse_args()
     with open(f"{args.data}/meta.json") as f:
         dim = json.load(f)["dim"]
-    (load if args.phase == "load" else query)(args, dim)
+    {"load": load, "merge": merge, "query": query}[args.phase](args, dim)
 
 
 if __name__ == "__main__":
