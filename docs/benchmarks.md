@@ -158,3 +158,32 @@ Query the engine the way the harness does: open-loop 8 QPS, top 10, BM25 `operat
 `run_benchmark.py` is also the older single-client microbench (lexical and kNN). It expects you to pass `--corpus` and `--queries` and to already have both servers listening. It does not send an API key, so the Kosha process has to be started with `KOSHA_AUTH=disabled` or the compare compose file.
 
 [scripts/bench/compare/chroma](../scripts/bench/compare/chroma/README.md) is a small local vector comparison against Chroma (`chromadb==1.5.9` HTTP server vs release `kosha-server` standalone) on 10,000 × 384-d synthetic clustered vectors with exact brute-force recall@10 for unfiltered, equality-filtered (10% selectivity), and compound-filtered (~5% selectivity) kNN. Recorded local results live in [scripts/bench/compare/chroma/RESULTS.md](../scripts/bench/compare/chroma/RESULTS.md).
+
+## Namespace vector tree (experimental)
+
+In-memory results for the leaf-aligned layout (`KOSHA_VECTOR_TREE`, `KOSHA_KNN_TREE_ROUTING`)
+are in [crates/kosha-vector-spfresh/README.md](../crates/kosha-vector-spfresh/README.md)
+("Namespace vector tree"): 200k ada-002 vectors from `KShivendu/dbpedia-entities-openai-1M`,
+prepared with [scripts/bench/prep_dbpedia.py](../scripts/bench/prep_dbpedia.py) and measured
+with `crates/kosha-vector-spfresh/tests/hierarchy_bench.rs`. They are single-threaded scoring
+numbers on an arm64 container with no I/O, not serving latency.
+
+[scripts/bench/tree_cold_path.py](../scripts/bench/tree_cold_path.py) loads a prepared set
+into a running server (70% flushed and fully compacted, which bootstraps the tree, then the
+rest in flushes) and fires kNN queries with `timings`; restart the server on an empty cache
+before each `query` run and read `s3_rounds`, `hydrate_files` and `knn_tree_*` from its
+`search timing:` lines (`KOSHA_SLOW_SEARCH_LOG_MS=0`, `KOSHA_COMPACTION_INTERVAL_MS=0`,
+`KOSHA_WARMUP_USAGE=off`).
+
+On the 10M MS MARCO vector suite:
+
+1. Build a vector snapshot with `server_env` including `KOSHA_VECTOR_TREE=1` and run a full
+   compaction after the load (`load_corpus.py --compact-after --compact-mode full`); that
+   compaction writes tree version 1 and re-keys every vector. A snapshot built without it
+   has no tree, and every tree point falls back to the default planner.
+2. Dispatch `benchmark.yml` with `suite=vector`, `mode=restore` from that snapshot,
+   `run_recall_check=true` and `knn_sweep=tree`: a baseline at
+   `KOSHA_KNN_BUDGET_FRACTION=0.05` with routing off, then routing on at fractions
+   0.05/0.03/0.02/0.01 of the tree's leaves.
+3. Compare recall@10, `knn_postings`, `knn_centroids` and p50/p99 per point in the sweep
+   table; `knn_tree_fragments` (postings read across segments) is the cost to watch.
