@@ -47,6 +47,14 @@
 #   ns100            routed, num_candidates 100 (the request default)
 #   ns1000, ns2000   routed, num_candidates 1000 / 2000
 #   ns5700           routed at the baseline's probe count (5% of ~114k)
+# The shorthand "tree" is the namespace vector tree (KOSHA_KNN_TREE_ROUTING,
+# default off). It only routes on a snapshot written with
+# KOSHA_VECTOR_TREE=1 and fully compacted afterwards (that compaction
+# bootstraps the tree; segments flushed before it are re-keyed); on any
+# other snapshot every point falls back to the default planner. The
+# fraction is of tree leaves, not of all segments' centroids:
+#   f0.05            baseline (tree routing off)
+#   t0.05 .. t0.01   routed, KOSHA_KNN_BUDGET_FRACTION 0.05 / 0.03 / 0.02 / 0.01
 # Each recall query reports which rule set its cutoff
 # (timings.knn_cutoff_rule: budget / eps / floor / zero_best), and the
 # report tabulates the shares, so a point that misses the bar can be read.
@@ -85,7 +93,7 @@ PY=~/venv311/bin/python3
 KNOBS="KOSHA_KNN_BUDGET_FRACTION KOSHA_KNN_BUDGET_MAX_CAP KOSHA_KNN_RELATIVE_CUTOFF_EPS KOSHA_KNN_RELATIVE_MIN_PROBES KOSHA_KNN_PROBE_RADIUS_ALPHA KOSHA_KNN_PROBE_RADIUS KOSHA_KNN_BOUND_STOP_ALPHA"
 # Planner modes a point may also set, but which, unlike KNOBS, keep the
 # container's value (e.g. from server_env) on points that do not set them.
-MODES="KOSHA_KNN_NAMESPACE_CENTROIDS"
+MODES="KOSHA_KNN_NAMESPACE_CENTROIDS KOSHA_KNN_TREE_ROUTING"
 
 if [ "$POINTS" = fractions ]; then
   POINTS="f0.05:KOSHA_KNN_BUDGET_FRACTION=0.05;f0.03:KOSHA_KNN_BUDGET_FRACTION=0.03;f0.02:KOSHA_KNN_BUDGET_FRACTION=0.02;f0.01:KOSHA_KNN_BUDGET_FRACTION=0.01"
@@ -111,6 +119,12 @@ if [ "$POINTS" = routing ]; then
   NSC=KOSHA_KNN_NAMESPACE_CENTROIDS=1
   POINTS="f0.05:KOSHA_KNN_BUDGET_FRACTION=0.05,KOSHA_KNN_NAMESPACE_CENTROIDS=0;ns100:$NSC;ns1000:$NSC,NUM_CANDIDATES=1000"
   POINTS="$POINTS;ns2000:$NSC,NUM_CANDIDATES=2000;ns5700:$NSC,NUM_CANDIDATES=5700"
+fi
+if [ "$POINTS" = tree ]; then
+  T=KOSHA_KNN_TREE_ROUTING=1
+  F=KOSHA_KNN_BUDGET_FRACTION
+  POINTS="f0.05:$F=0.05,KOSHA_KNN_TREE_ROUTING=0;t0.05:$T,$F=0.05;t0.03:$T,$F=0.03"
+  POINTS="$POINTS;t0.02:$T,$F=0.02;t0.01:$T,$F=0.01"
 fi
 case "$POINTS" in *[!A-Za-z0-9_.=:\;,-]*) echo "points may only contain [A-Za-z0-9_.=:;,-]: $POINTS"; exit 1 ;; esac
 

@@ -224,6 +224,10 @@ on:
           built with KOSHA_VECTOR_WRITE_VERSION=5); "routing" =
           KOSHA_KNN_NAMESPACE_CENTROIDS=1 at num_candidates 100/1000/2000/5700
           plus f0.05 (#253);
+          "tree" = KOSHA_KNN_TREE_ROUTING=1 at budget fractions
+          0.05/0.03/0.02/0.01 of tree leaves plus f0.05 (needs a
+          vector_snapshot written with KOSHA_VECTOR_TREE=1 and fully
+          compacted, else every point falls back);
           or points "label:ENV=V,ENV=V;label2:..." over the kNN probe knobs
           (see scripts/bench/bm25_scale/vm/knn_budget_sweep.sh). Each point
           restarts the server with those env vars, runs a warm kNN phase of
