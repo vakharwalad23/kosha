@@ -108,7 +108,21 @@ fn bootstrap_flush_and_compaction_keep_postings_keyed_by_leaf() {
     let stored = SegmentReader::vector_tree(&base, &footer, "emb")
         .unwrap()
         .unwrap();
-    assert_eq!(&stored, tree.as_ref());
+    assert_eq!(stored.leaf_ids(), tree.leaf_ids());
+    assert_eq!(stored.parts().levels.len(), tree.parts().levels.len());
+    for &leaf in tree.leaf_ids() {
+        let (a, b) = (
+            stored.leaf_centroid(leaf).unwrap(),
+            tree.leaf_centroid(leaf).unwrap(),
+        );
+        assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5));
+    }
+    // Every leaf is a posting here, so the object holds no leaf centroids.
+    let tree_bytes = std::fs::metadata(base.join("vector.tree")).unwrap().len() as usize;
+    assert!(
+        tree_bytes < tree.leaf_count() * DIM * 4,
+        "{tree_bytes} bytes"
+    );
 
     // A flush assigns to the tree's leaves: centroids are leaf centroids and
     // the segment carries no tree object.

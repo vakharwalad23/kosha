@@ -1719,8 +1719,15 @@ impl SegmentWriter {
                 self.backend
                     .write(&meta.leaves_file().unwrap(), &leaves_bytes)?;
                 if let Some(file) = meta.tree_file() {
-                    self.backend
-                        .write(&file, &vector_tree::encode_vector_tree(tree))?;
+                    // A one-leaf posting here is centred on its leaf: the tree
+                    // object need not repeat that centroid.
+                    let own: HashSet<u32> = leaves
+                        .iter()
+                        .filter(|l| l.len() == 1)
+                        .map(|l| l[0])
+                        .collect();
+                    let bytes = vector_tree::encode_vector_tree(tree, |leaf| own.contains(&leaf));
+                    self.backend.write(&file, &bytes)?;
                 }
                 self.vector_trees_written
                     .lock()
@@ -11417,16 +11424,41 @@ impl SegmentReader {
         footer: &Footer,
         field: &str,
     ) -> Result<Option<VectorTree>, KoshaError> {
-        let Some(file) = footer
+        let Some(meta) = footer
             .vector_fields
             .iter()
             .flatten()
             .find(|m| m.name == field)
-            .and_then(|m| m.tree_file())
         else {
             return Ok(None);
         };
-        vector_tree::decode_vector_tree(&fs::read(dir.join(file))?).map(Some)
+        let Some(file) = meta.tree_file() else {
+            return Ok(None);
+        };
+        let bytes = fs::read(dir.join(file))?;
+        // Leaves the object left out are centred on this segment's one-leaf
+        // postings; read lazily, a format 1 object never needs them.
+        let own = std::cell::OnceCell::new();
+        let own_centroids = || -> HashMap<u32, Vec<f32>> {
+            let Some((_, leaves)) = Self::vector_posting_leaves(dir, footer, field) else {
+                return HashMap::new();
+            };
+            let offsets = fs::read(dir.join(meta.offsets_file())).ok();
+            let postings = offsets.as_deref().and_then(|data| {
+                let version = u32::from_le_bytes(data.get(4..8)?.try_into().ok()?);
+                parse_vector_offsets(data, meta.dim, version)
+            });
+            leaves
+                .into_iter()
+                .zip(postings.unwrap_or_default())
+                .filter(|(l, _)| l.len() == 1)
+                .map(|(l, p)| (l[0], p.centroid))
+                .collect()
+        };
+        vector_tree::decode_vector_tree(&bytes, |leaf| {
+            own.get_or_init(own_centroids).get(&leaf).cloned()
+        })
+        .map(Some)
     }
 
     /// Reads namespace routing metadata from existing offsets sidecars,

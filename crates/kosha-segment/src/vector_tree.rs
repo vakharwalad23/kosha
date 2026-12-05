@@ -8,9 +8,14 @@
 //!
 //! Tree object (`KVT1`), little-endian, CRC32 of everything before it last:
 //! `magic, format, version:u64, dim, fanout, beam_factor:f32, min_beam,
-//! next_leaf, n, leaf_ids[n], leaf_parent[n], leaf_centroids[n*dim],
+//! next_leaf, n, leaf_ids[n], leaf_parent[n], centroids,
 //! levels, {nodes, parent[nodes], centroids[nodes*dim], {len, children}},
 //! forwards, {leaf, version:u64, len, successors}, crc32`.
+//! `centroids` is `leaf_centroids[n*dim]` in format 1; in format 2 it is
+//! `inline, slot[inline], leaf_centroids[inline*dim]` and every other leaf's
+//! centroid is the one its single-leaf posting stores in the same
+//! segment's `vector.offsets` (a leaf-sized copy of the tree is not kept
+//! twice).
 //!
 //! Leaf sidecar (`KVLF`), postings in `vector.offsets` order: format 2 is
 //! `magic, format, tree_version:u64, count, {n, leaf_id[n]} x count` (a
@@ -26,7 +31,7 @@ pub use kosha_vector_spfresh::hierarchy::VectorTree;
 use kosha_vector_spfresh::hierarchy::{Forward, Level, TreeConfig, TreeParts};
 
 pub const VECTOR_TREE_MAGIC: u32 = u32::from_le_bytes(*b"KVT1");
-pub const VECTOR_TREE_FORMAT: u32 = 1;
+pub const VECTOR_TREE_FORMAT: u32 = 2;
 pub const VECTOR_LEAVES_MAGIC: u32 = u32::from_le_bytes(*b"KVLF");
 pub const VECTOR_LEAVES_FORMAT: u32 = 2;
 
@@ -149,9 +154,14 @@ impl VectorTreeCache {
     }
 }
 
-pub fn encode_vector_tree(tree: &VectorTree) -> Vec<u8> {
+/// `external(leaf)`: the segment stores this leaf's centroid in its own
+/// `vector.offsets`, so it is left out here.
+pub fn encode_vector_tree(tree: &VectorTree, external: impl Fn(u32) -> bool) -> Vec<u8> {
     let p = tree.parts();
-    let mut out = Vec::with_capacity(64 + p.leaf_centroids.len() * 4 + p.leaf_ids.len() * 8);
+    let inline: Vec<usize> = (0..p.leaf_ids.len())
+        .filter(|&s| !external(p.leaf_ids[s]))
+        .collect();
+    let mut out = Vec::with_capacity(64 + inline.len() * p.dim * 4 + p.leaf_ids.len() * 8);
     put_u32(&mut out, VECTOR_TREE_MAGIC);
     put_u32(&mut out, VECTOR_TREE_FORMAT);
     out.extend_from_slice(&p.version.to_le_bytes());
@@ -163,7 +173,11 @@ pub fn encode_vector_tree(tree: &VectorTree) -> Vec<u8> {
     put_u32(&mut out, p.leaf_ids.len() as u32);
     p.leaf_ids.iter().for_each(|&v| put_u32(&mut out, v));
     p.leaf_parent.iter().for_each(|&v| put_u32(&mut out, v));
-    put_f32s(&mut out, &p.leaf_centroids);
+    put_u32(&mut out, inline.len() as u32);
+    inline.iter().for_each(|&s| put_u32(&mut out, s as u32));
+    for &s in &inline {
+        put_f32s(&mut out, &p.leaf_centroids[s * p.dim..(s + 1) * p.dim]);
+    }
     put_u32(&mut out, p.levels.len() as u32);
     for level in &p.levels {
         put_u32(&mut out, level.parent.len() as u32);
@@ -186,7 +200,11 @@ pub fn encode_vector_tree(tree: &VectorTree) -> Vec<u8> {
     out
 }
 
-pub fn decode_vector_tree(bytes: &[u8]) -> Result<VectorTree, KoshaError> {
+/// `external(leaf)`: the centroid of a leaf the object left out (format 2).
+pub fn decode_vector_tree(
+    bytes: &[u8],
+    external: impl Fn(u32) -> Option<Vec<f32>>,
+) -> Result<VectorTree, KoshaError> {
     let corrupt = |what: &str| KoshaError::CorruptSegment(format!("vector tree: {what}"));
     if bytes.len() < 12 {
         return Err(corrupt("truncated"));
@@ -200,7 +218,7 @@ pub fn decode_vector_tree(bytes: &[u8]) -> Result<VectorTree, KoshaError> {
         return Err(corrupt("bad magic"));
     }
     let format = r.u32()?;
-    if format != VECTOR_TREE_FORMAT {
+    if format != 1 && format != VECTOR_TREE_FORMAT {
         return Err(corrupt(&format!("unknown format {format}")));
     }
     let version = r.u64()?;
@@ -214,7 +232,33 @@ pub fn decode_vector_tree(bytes: &[u8]) -> Result<VectorTree, KoshaError> {
     let n = r.u32()? as usize;
     let leaf_ids = r.u32s(n)?;
     let leaf_parent = r.u32s(n)?;
-    let leaf_centroids = r.f32s(n.checked_mul(dim).ok_or_else(|| corrupt("size"))?)?;
+    let size = |count: usize| count.checked_mul(dim).ok_or_else(|| corrupt("size"));
+    let leaf_centroids = if format == 1 {
+        r.f32s(size(n)?)?
+    } else {
+        let inline = r.u32()? as usize;
+        let slots = r.u32s(inline)?;
+        let rows = r.f32s(size(inline)?)?;
+        let mut have: Vec<Option<&[f32]>> = vec![None; n];
+        for (i, &s) in slots.iter().enumerate() {
+            *have
+                .get_mut(s as usize)
+                .ok_or_else(|| corrupt("inline slot"))? = Some(&rows[i * dim..(i + 1) * dim]);
+        }
+        let mut all = Vec::with_capacity(size(n)?);
+        for (slot, row) in have.into_iter().enumerate() {
+            match row {
+                Some(row) => all.extend_from_slice(row),
+                None => {
+                    let c = external(leaf_ids[slot])
+                        .filter(|c| c.len() == dim)
+                        .ok_or_else(|| corrupt("centroid of an external leaf missing"))?;
+                    all.extend_from_slice(&c);
+                }
+            }
+        }
+        all
+    };
     let mut levels = Vec::new();
     for _ in 0..r.u32()? {
         let nodes = r.u32()? as usize;
@@ -385,18 +429,34 @@ mod tests {
         let t = tree();
         assert!(t.levels() >= 2);
         assert!(!t.parts().forward.is_empty());
-        let bytes = encode_vector_tree(&t);
-        assert_eq!(decode_vector_tree(&bytes).unwrap(), t);
+        let bytes = encode_vector_tree(&t, |_| false);
+        assert_eq!(decode_vector_tree(&bytes, |_| None).unwrap(), t);
+    }
+
+    #[test]
+    fn external_leaf_centroids_are_left_out_and_filled_back_in() {
+        let t = tree();
+        let even = |leaf: u32| leaf.is_multiple_of(2);
+        let full = encode_vector_tree(&t, |_| false);
+        let slim = encode_vector_tree(&t, even);
+        let external = t.leaf_ids().iter().filter(|&&l| even(l)).count();
+        assert_eq!(full.len() - slim.len(), external * (t.dim() * 4 + 4));
+        let lookup = |leaf: u32| even(leaf).then(|| t.leaf_centroid(leaf).unwrap().to_vec());
+        assert_eq!(decode_vector_tree(&slim, lookup).unwrap(), t);
+        assert!(
+            decode_vector_tree(&slim, |_| None).is_err(),
+            "missing centroids refused"
+        );
     }
 
     #[test]
     fn corrupt_or_truncated_trees_are_refused() {
-        let bytes = encode_vector_tree(&tree());
+        let bytes = encode_vector_tree(&tree(), |_| false);
         let mut flipped = bytes.clone();
         flipped[40] ^= 1;
-        assert!(decode_vector_tree(&flipped).is_err());
-        assert!(decode_vector_tree(&bytes[..bytes.len() / 2]).is_err());
-        assert!(decode_vector_tree(&[]).is_err());
+        assert!(decode_vector_tree(&flipped, |_| None).is_err());
+        assert!(decode_vector_tree(&bytes[..bytes.len() / 2], |_| None).is_err());
+        assert!(decode_vector_tree(&[], |_| None).is_err());
     }
 
     #[test]
