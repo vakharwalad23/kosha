@@ -16,6 +16,11 @@
 //! truth is recomputed when the base is capped). Latency is single-threaded
 //! per query unless a column says otherwise; it is in-memory scoring, no I/O.
 
+// kosha-segment's compaction writer, as compaction_merge.rs models it.
+#[allow(dead_code)]
+#[path = "common/compaction.rs"]
+mod compaction;
+
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -856,6 +861,8 @@ fn churn(drift: bool) {
 
     let t = Instant::now();
     let mut kosha = Segmented::build(&data, std::slice::from_ref(&w.initial), &cfg);
+    // Per segment, the members of each posting: the inputs of today's compaction.
+    let mut kosha_segments: Vec<Vec<Vec<u32>>> = vec![clustered(&data, &w.initial, &cfg)];
     let mut ns = namespace(&data, &w.initial, &cfg);
     writeln!(
         extra,
@@ -875,12 +882,16 @@ fn churn(drift: bool) {
             dead[id as usize] = false;
         }
         let t = Instant::now();
-        kosha.add(
-            ClusterIndex::build(&data.rows(ins.iter().copied()), cfg.clone())
-                .unwrap()
-                .snapshot(),
-        );
+        let snap = ClusterIndex::build(&data.rows(ins.iter().copied()), cfg.clone())
+            .unwrap()
+            .snapshot();
         flush_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        kosha_segments.push(
+            snap.iter()
+                .map(|p| p.entries.iter().map(|e| e.0).collect())
+                .collect(),
+        );
+        kosha.add(snap);
         let t = Instant::now();
         let delta = ns.apply_batch(data.rows(ins.iter().copied()), del).unwrap();
         lire_ms.push(t.elapsed().as_secs_f64() * 1e3);
@@ -919,6 +930,7 @@ fn churn(drift: bool) {
     let mut points = segmented_curve(&data, &gt, "kosha/1+10", &kosha, &dead);
     let lire = aligned_from_namespace(&ns, std::slice::from_ref(&live));
     points.extend(aligned_curve(&data, &gt, "lire-tree", &lire, &dead, false));
+    drop((lire, ns));
     points.extend(aligned_curve(
         &data,
         &gt,
@@ -927,6 +939,38 @@ fn churn(drift: bool) {
         &dead,
         false,
     ));
+
+    // Today's full compaction of the same 11 segments: adopt the largest
+    // input's postings, absorb the others, LIRE rebalance.
+    let deleted: HashSet<u32> = (0..data.n() as u32).filter(|&i| dead[i as usize]).collect();
+    let inputs = kosha_segments
+        .iter()
+        .map(|seg| compaction::Input::Postings(postings_of(&data, seg)))
+        .collect();
+    let t = Instant::now();
+    let merged = compaction::lire_merge(inputs, &deleted, &cfg);
+    let kosha_compact_ms = t.elapsed().as_secs_f64() * 1e3;
+    let mut kosha_compacted = Segmented {
+        dim: data.dim,
+        centroids: Vec::new(),
+        members: Vec::new(),
+    };
+    kosha_compacted.add(merged.snapshot());
+    drop(merged);
+    writeln!(
+        extra,
+        "kosha full compaction (adopt + absorb + LIRE): {kosha_compact_ms:.0} ms, {} postings",
+        kosha_compacted.len()
+    )
+    .unwrap();
+    points.extend(segmented_curve(
+        &data,
+        &gt,
+        "kosha/compacted",
+        &kosha_compacted,
+        &dead,
+    ));
+    drop(kosha_compacted);
 
     // A full compaction of the aligned segments: merge by leaf, then LIRE.
     let t = Instant::now();

@@ -294,9 +294,12 @@ recall 0.95 and reaches 0.958 at the 5% budget; leaf-aligned flushes with
 no compaction scan 4,473 and reach 0.971, the same as a rebuild from
 scratch (4,539, 0.971). With drifting inserts the aligned and LIRE-kept
 leaves stay within 0.5 points of a rebuild at the 5% budget (0.971 vs
-0.976) but need about 34% more vectors for 0.98. A full aligned compaction
-of 150k vectors takes 1.6 s; assigning a 5k flush takes 1.5 s against
-0.5 s to cluster it.
+0.976) but need about 34% more vectors for 0.98. A full compaction closes
+most of the gap for today's layout: its LIRE merge (adopt, absorb,
+rebalance) reaches 0.971 and needs 4,959 vectors for 0.95, against 0.972
+and 4,520 for the aligned merge. The aligned merge of the 11 segments takes
+1.3 s against 2.4 s; assigning a 5k flush to leaves takes 1.2 s against
+0.45 s to cluster it.
 
 Routing 120k leaves (about 10M vectors) to a 6,000-leaf budget: a flat
 scan takes 20.7 ms; the orthant directory (`namespace_centroids`) cannot
