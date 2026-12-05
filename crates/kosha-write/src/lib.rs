@@ -5918,7 +5918,7 @@ fn seed_merged_vector_index(
                 centroid: p.centroid,
                 dropped: before - doc_seqs.len(),
                 doc_seqs,
-                leaf: leaves.as_ref().map(|l| l[i]),
+                leaves: leaves.as_ref().map_or_else(Vec::new, |l| l[i].clone()),
             }
         });
         writer.seed_vector_postings_with_reference(&meta.name, seeds, meta.radius_reference);

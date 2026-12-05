@@ -90,6 +90,35 @@ pub struct TreeParts {
     pub forward: BTreeMap<u32, Forward>,
 }
 
+/// How a flush (or a compaction that does not rebalance) assigns vectors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AssignOptions {
+    /// Upper nodes kept per level while routing one vector: it needs one
+    /// nearest leaf, not the query beam's hundreds.
+    pub beam: usize,
+    /// A leaf with fewer members joins the nearest posting under its
+    /// level-0 node, so a small segment does not write one tiny posting
+    /// per leaf it touches. `1` keeps one posting per leaf.
+    pub min_posting: usize,
+}
+
+impl Default for AssignOptions {
+    fn default() -> Self {
+        Self {
+            beam: ASSIGN_BEAM,
+            min_posting: MIN_SHARED_POSTING,
+        }
+    }
+}
+
+/// Assignment beam. `assign_beam` bench (1,852 leaves): 4 finds the exact
+/// nearest leaf for 96% of vectors at 0.13x the cost of beam 32.
+pub const ASSIGN_BEAM: usize = 4;
+/// Smallest posting a flush writes before leaves share. Churn bench (200k,
+/// recall 0.95): 4 halves a flush's postings for 17% more vectors scanned;
+/// 16 cuts them 7x for 85% more.
+pub const MIN_SHARED_POSTING: usize = 4;
+
 /// Leaves chosen for a query, nearest first, with the centroids scored.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Routed {
@@ -277,6 +306,10 @@ impl VectorTree {
     /// The `wanted` nearest leaves to a unit `query`, found by beam search
     /// down the upper levels.
     pub fn route(&self, query: &[f32], wanted: usize) -> Routed {
+        self.route_with(query, wanted, self.parts.config.min_beam)
+    }
+
+    fn route_with(&self, query: &[f32], wanted: usize, min_beam: usize) -> Routed {
         let levels = &self.parts.levels;
         if levels.is_empty() {
             return self.route_flat(query, wanted);
@@ -295,7 +328,7 @@ impl VectorTree {
             scored += ranked.len();
             let per_node = self.leaf_count() as f32 / level.live().max(1) as f32;
             let beam = ((config.beam_factor * wanted as f32 / per_node).ceil() as usize)
-                .max(config.min_beam)
+                .max(min_beam)
                 .max(1);
             keep_nearest(&mut ranked, beam);
             frontier = ranked
@@ -330,39 +363,115 @@ impl VectorTree {
         Routed { leaves, scored }
     }
 
-    /// The leaf a new vector belongs to (a flush assigns, never clusters).
+    /// The leaf a new vector belongs to (a flush assigns, never clusters),
+    /// routed with [`AssignOptions::default`]'s beam.
     pub fn assign(&self, vector: &[f32]) -> Option<u32> {
-        let mut unit = vector.to_vec();
-        normalize_in_place(&mut unit);
-        self.route(&unit, 1).leaves.first().map(|&(id, _)| id)
+        self.assign_with(vector, AssignOptions::default().beam)
     }
 
-    /// Groups `vectors` by [`Self::assign`] into postings keyed by leaf id,
-    /// centred on the leaf centroid, ascending leaf id.
-    pub fn assign_postings(&self, vectors: Vec<(u32, Vec<f32>)>) -> Vec<(u32, PostingSnapshot)> {
+    /// [`Self::assign`] keeping `beam` upper nodes per level.
+    pub fn assign_with(&self, vector: &[f32], beam: usize) -> Option<u32> {
+        let mut unit = vector.to_vec();
+        normalize_in_place(&mut unit);
+        self.route_with(&unit, 1, beam.max(1))
+            .leaves
+            .first()
+            .map(|&(id, _)| id)
+    }
+
+    /// Groups `vectors` into postings by the leaf each is assigned to; see
+    /// [`AssignOptions`] for when leaves share a posting. Each posting
+    /// lists the leaves it holds.
+    pub fn assign_postings(
+        &self,
+        vectors: Vec<(u32, Vec<f32>)>,
+        options: AssignOptions,
+    ) -> Vec<(Vec<u32>, PostingSnapshot)> {
         let mut by_leaf: BTreeMap<u32, Vec<(u32, Vec<f32>)>> = BTreeMap::new();
         for (id, v) in vectors {
-            if let Some(leaf) = self.assign(&v) {
+            if let Some(leaf) = self.assign_with(&v, options.beam) {
                 by_leaf.entry(leaf).or_default().push((id, v));
             }
         }
-        by_leaf
-            .into_iter()
-            .map(|(leaf, entries)| (leaf, self.posting(leaf, entries)))
-            .collect()
+        self.share_postings(by_leaf, options.min_posting)
+    }
+
+    /// Postings for `by_leaf` (current leaf -> members), ordered by level-0
+    /// node so neighbouring leaves are adjacent on disk. A leaf with fewer
+    /// than `min_posting` members joins the nearest posting under the same
+    /// node, until none is that small or the node has one posting left.
+    fn share_postings(
+        &self,
+        by_leaf: BTreeMap<u32, Vec<(u32, Vec<f32>)>>,
+        min_posting: usize,
+    ) -> Vec<(Vec<u32>, PostingSnapshot)> {
+        struct Shared {
+            leaves: Vec<u32>,
+            centroid_sum: Vec<f32>,
+            entries: Vec<(u32, Vec<f32>)>,
+        }
+        let mut by_node: BTreeMap<u32, Vec<Shared>> = BTreeMap::new();
+        for (leaf, entries) in by_leaf {
+            let Some(&slot) = self.leaf_slot.get(&leaf) else {
+                continue;
+            };
+            let node = self.parts.leaf_parent[slot as usize];
+            by_node.entry(node).or_default().push(Shared {
+                leaves: vec![leaf],
+                centroid_sum: self.leaf_row(slot as usize).to_vec(),
+                entries,
+            });
+        }
+        let mut out = Vec::new();
+        for (_, mut postings) in by_node {
+            while postings.len() > 1 {
+                let (i, smallest) = postings
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (i, p.entries.len()))
+                    .min_by_key(|&(_, n)| n)
+                    .unwrap();
+                if smallest >= min_posting {
+                    break;
+                }
+                let small = postings.swap_remove(i);
+                let affinity = |p: &Shared| {
+                    dot(&small.centroid_sum, &p.centroid_sum)
+                        / dot(&p.centroid_sum, &p.centroid_sum)
+                            .sqrt()
+                            .max(f32::MIN_POSITIVE)
+                };
+                let j = (0..postings.len())
+                    .max_by(|&a, &b| affinity(&postings[a]).total_cmp(&affinity(&postings[b])))
+                    .unwrap();
+                let target = &mut postings[j];
+                target.leaves.extend(small.leaves);
+                target.entries.extend(small.entries);
+                for (t, s) in target.centroid_sum.iter_mut().zip(&small.centroid_sum) {
+                    *t += s;
+                }
+            }
+            for mut p in postings {
+                p.leaves.sort_unstable();
+                let posting = if p.leaves.len() == 1 {
+                    self.posting(p.leaves[0], p.entries)
+                } else {
+                    let mut centroid =
+                        mean_vector(p.entries.iter().map(|(_, v)| v.as_slice()), self.dim());
+                    normalize_in_place(&mut centroid);
+                    radius_posting(centroid, p.entries)
+                };
+                out.push((p.leaves, posting));
+            }
+        }
+        out
     }
 
     fn posting(&self, leaf: u32, entries: Vec<(u32, Vec<f32>)>) -> PostingSnapshot {
-        let centroid = self.leaf_centroid(leaf).expect("current leaf").to_vec();
-        let radius = entries
-            .iter()
-            .map(|(_, v)| cosine_distance(&centroid, v))
-            .fold(0.0f32, f32::max);
-        PostingSnapshot {
-            centroid,
+        radius_posting(
+            self.leaf_centroid(leaf).expect("current leaf").to_vec(),
             entries,
-            radius,
-        }
+        )
     }
 
     /// The current leaves holding what `leaf` held when it was written:
@@ -386,12 +495,17 @@ impl VectorTree {
     }
 
     /// Current leaf -> posting indexes of a segment whose postings were
-    /// written for `posting_leaves` (one leaf id per posting).
-    pub fn remap(&self, posting_leaves: &[u32]) -> Option<LeafRemap> {
+    /// written for `posting_leaves` (the leaves each posting holds).
+    pub fn remap(&self, posting_leaves: &[Vec<u32>]) -> Option<LeafRemap> {
         let mut by_leaf: HashMap<u32, Vec<u32>> = HashMap::new();
-        for (posting, &leaf) in posting_leaves.iter().enumerate() {
-            for current in self.resolve(leaf)? {
-                by_leaf.entry(current).or_default().push(posting as u32);
+        for (posting, leaves) in posting_leaves.iter().enumerate() {
+            for &leaf in leaves {
+                for current in self.resolve(leaf)? {
+                    let list = by_leaf.entry(current).or_default();
+                    if list.last() != Some(&(posting as u32)) {
+                        list.push(posting as u32);
+                    }
+                }
             }
         }
         Some(LeafRemap { by_leaf })
@@ -444,6 +558,14 @@ impl VectorTree {
             self.parts.levels[0].children[parent as usize].retain(|&c| c != id);
         }
         parent
+    }
+
+    /// The level-0 node holding `leaf` ([`NO_PARENT`] without upper levels
+    /// or for an unknown leaf).
+    pub fn leaf_node(&self, leaf: u32) -> u32 {
+        self.leaf_slot
+            .get(&leaf)
+            .map_or(NO_PARENT, |&slot| self.parts.leaf_parent[slot as usize])
     }
 
     fn set_leaf_centroid(&mut self, id: u32, centroid: &[f32]) -> u32 {
@@ -817,27 +939,40 @@ impl NamespaceIndex {
 }
 
 /// `(leaf id, members)`: one input posting, or one merged output posting.
-pub type LeafGroup = (u32, Vec<(u32, Vec<f32>)>);
+pub type LeafGroup = (Vec<u32>, Vec<(u32, Vec<f32>)>);
 
-/// Postings keyed by current leaf id, and what LIRE changed in the tree.
-pub type AlignedPostings = (Vec<(u32, PostingSnapshot)>, TreeDelta);
+/// Postings with the current leaves each holds, and what LIRE changed.
+pub type AlignedPostings = (Vec<(Vec<u32>, PostingSnapshot)>, TreeDelta);
 
 /// Compaction for leaf-aligned segments: `groups` are the inputs' postings
-/// as `(leaf id written, members)`. Members are regrouped under current
+/// as `(leaf ids written, members)`. Members are regrouped under current
 /// leaves (an older leaf's members go to the nearest of its successors),
 /// postings with the same leaf merge, and with `rebalance` LIRE then
 /// splits and merges leaves by this output's sizes, updating `tree`.
 /// Only a compaction holding most of the namespace should rebalance:
 /// a partial one would merge leaves that are small only in its inputs.
+/// Without `rebalance`, leaves left with fewer than `min_posting` members
+/// share postings as a flush does ([`AssignOptions::min_posting`]).
 pub fn compact_aligned(
     tree: &mut VectorTree,
     groups: Vec<LeafGroup>,
     leaf_config: ClusterIndexConfig,
     rebalance: bool,
+    min_posting: usize,
 ) -> Result<AlignedPostings, VectorIndexError> {
     let mut buckets: BTreeMap<u32, Vec<(u32, Vec<f32>)>> = BTreeMap::new();
-    for (leaf, members) in groups {
-        match tree.resolve(leaf) {
+    for (leaves, members) in groups {
+        let resolved: Option<Vec<u32>> = leaves
+            .iter()
+            .map(|&leaf| tree.resolve(leaf))
+            .collect::<Option<Vec<_>>>()
+            .map(|sets| {
+                let mut all: Vec<u32> = sets.into_iter().flatten().collect();
+                all.sort_unstable();
+                all.dedup();
+                all
+            });
+        match resolved {
             Some(current) if current.len() == 1 => {
                 buckets.entry(current[0]).or_default().extend(members);
             }
@@ -863,6 +998,12 @@ pub fn compact_aligned(
             }
         }
     }
+    if !rebalance {
+        return Ok((
+            tree.share_postings(buckets, min_posting),
+            TreeDelta::default(),
+        ));
+    }
     let mut slot_leaf: Vec<Option<u32>> = Vec::with_capacity(buckets.len());
     let snaps: Vec<PostingSnapshot> = buckets
         .into_iter()
@@ -877,14 +1018,11 @@ pub fn compact_aligned(
         })
         .collect();
     let mut index = ClusterIndex::from_postings(snaps, leaf_config)?;
-    let mut delta = TreeDelta::default();
-    if rebalance {
-        index.events = Some(Vec::new());
-        index.rebalance();
-        let events = index.events.take().unwrap_or_default();
-        delta = tree.apply_events(&index, &mut slot_leaf, events);
-    }
-    let out = index
+    index.events = Some(Vec::new());
+    index.rebalance();
+    let events = index.events.take().unwrap_or_default();
+    let delta = tree.apply_events(&index, &mut slot_leaf, events);
+    let mut out: Vec<(Vec<u32>, PostingSnapshot)> = index
         .active_posting_ids()
         .zip(index.snapshot())
         .filter_map(|(slot, mut snap)| {
@@ -895,10 +1033,25 @@ pub fn compact_aligned(
                 .iter()
                 .map(|(_, v)| cosine_distance(&snap.centroid, v))
                 .fold(0.0f32, f32::max);
-            Some((leaf, snap))
+            Some((vec![leaf], snap))
         })
         .collect();
+    // Tree order: leaves a query beam picks together are adjacent on disk,
+    // so their ranged reads coalesce.
+    out.sort_by_key(|(leaves, _)| (tree.leaf_node(leaves[0]), leaves[0]));
     Ok((out, delta))
+}
+
+fn radius_posting(centroid: Vec<f32>, entries: Vec<(u32, Vec<f32>)>) -> PostingSnapshot {
+    let radius = entries
+        .iter()
+        .map(|(_, v)| cosine_distance(&centroid, v))
+        .fold(0.0f32, f32::max);
+    PostingSnapshot {
+        centroid,
+        entries,
+        radius,
+    }
 }
 
 fn unit_centroid(index: &ClusterIndex, slot: PostingId) -> Option<Vec<f32>> {

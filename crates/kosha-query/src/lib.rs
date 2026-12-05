@@ -3742,8 +3742,8 @@ impl KnnMode {
     }
 }
 
-/// Leaf id per posting by (segment, field); `None` for an unaligned column.
-type KnnTreeLeavesCache = HashMap<(kosha_core::SegmentId, String), Option<Arc<Vec<u32>>>>;
+/// The leaves of each posting by (segment, field); `None` for an unaligned column.
+type KnnTreeLeavesCache = HashMap<(kosha_core::SegmentId, String), Option<Arc<Vec<Vec<u32>>>>>;
 
 /// Ceiling on cached per-segment leaf lists; the cache is cleared past it.
 // ponytail: clear-all on overflow, an LRU if hit rates ever matter.
@@ -5943,7 +5943,7 @@ impl Searcher {
         id: &kosha_core::SegmentId,
         field: &str,
         reader: &TrackedSegment,
-    ) -> Option<Arc<Vec<u32>>> {
+    ) -> Option<Arc<Vec<Vec<u32>>>> {
         let key = (id.clone(), field.to_string());
         if let Some(hit) = self.knn_tree_leaves.lock().unwrap().get(&key) {
             return hit.clone();

@@ -12,8 +12,10 @@
 //! levels, {nodes, parent[nodes], centroids[nodes*dim], {len, children}},
 //! forwards, {leaf, version:u64, len, successors}, crc32`.
 //!
-//! Leaf sidecar (`KVLF`): `magic, format, tree_version:u64, count,
-//! leaf_id[count]` with one leaf id per posting, in `vector.offsets` order.
+//! Leaf sidecar (`KVLF`), postings in `vector.offsets` order: format 2 is
+//! `magic, format, tree_version:u64, count, {n, leaf_id[n]} x count` (a
+//! posting can hold several leaves); format 1, `... count, leaf_id[count]`
+//! with one leaf per posting, is still read.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -26,7 +28,7 @@ use kosha_vector_spfresh::hierarchy::{Forward, Level, TreeConfig, TreeParts};
 pub const VECTOR_TREE_MAGIC: u32 = u32::from_le_bytes(*b"KVT1");
 pub const VECTOR_TREE_FORMAT: u32 = 1;
 pub const VECTOR_LEAVES_MAGIC: u32 = u32::from_le_bytes(*b"KVLF");
-pub const VECTOR_LEAVES_FORMAT: u32 = 1;
+pub const VECTOR_LEAVES_FORMAT: u32 = 2;
 
 /// `KOSHA_VECTOR_TREE=1` (off by default): flushes assign vectors to the
 /// namespace tree's leaves and compactions merge postings by leaf.
@@ -260,30 +262,41 @@ pub fn decode_vector_tree(bytes: &[u8]) -> Result<VectorTree, KoshaError> {
     .map_err(|e| corrupt(&e.to_string()))
 }
 
-pub fn encode_vector_leaves(tree_version: u64, leaves: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(20 + leaves.len() * 4);
+pub fn encode_vector_leaves(tree_version: u64, leaves: &[Vec<u32>]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20 + leaves.len() * 8);
     put_u32(&mut out, VECTOR_LEAVES_MAGIC);
     put_u32(&mut out, VECTOR_LEAVES_FORMAT);
     out.extend_from_slice(&tree_version.to_le_bytes());
     put_u32(&mut out, leaves.len() as u32);
-    leaves.iter().for_each(|&v| put_u32(&mut out, v));
+    for posting in leaves {
+        put_u32(&mut out, posting.len() as u32);
+        posting.iter().for_each(|&v| put_u32(&mut out, v));
+    }
     out
 }
 
-/// `(tree version, leaf id per posting)`.
-pub fn decode_vector_leaves(bytes: &[u8]) -> Result<(u64, Vec<u32>), KoshaError> {
+/// `(tree version, the leaves of each posting)`.
+pub fn decode_vector_leaves(bytes: &[u8]) -> Result<(u64, Vec<Vec<u32>>), KoshaError> {
     let corrupt = |what: &str| KoshaError::CorruptSegment(format!("vector leaves: {what}"));
     let mut r = Reader(bytes);
     if r.u32()? != VECTOR_LEAVES_MAGIC {
         return Err(corrupt("bad magic"));
     }
     let format = r.u32()?;
-    if format != VECTOR_LEAVES_FORMAT {
-        return Err(corrupt(&format!("unknown format {format}")));
-    }
     let version = r.u64()?;
     let count = r.u32()? as usize;
-    let leaves = r.u32s(count)?;
+    let leaves = match format {
+        1 => r.u32s(count)?.into_iter().map(|l| vec![l]).collect(),
+        VECTOR_LEAVES_FORMAT => {
+            let mut out = Vec::with_capacity(count.min(bytes.len() / 4));
+            for _ in 0..count {
+                let n = r.u32()? as usize;
+                out.push(r.u32s(n)?);
+            }
+            out
+        }
+        _ => return Err(corrupt(&format!("unknown format {format}"))),
+    };
     if !r.0.is_empty() {
         return Err(corrupt("trailing bytes"));
     }
@@ -388,12 +401,25 @@ mod tests {
 
     #[test]
     fn leaves_round_trip_and_refuse_garbage() {
-        let bytes = encode_vector_leaves(7, &[3, 1, 4, 1, 5]);
-        assert_eq!(
-            decode_vector_leaves(&bytes).unwrap(),
-            (7, vec![3, 1, 4, 1, 5])
-        );
+        let postings = vec![vec![3], vec![1, 4], vec![1, 5, 9]];
+        let bytes = encode_vector_leaves(7, &postings);
+        assert_eq!(decode_vector_leaves(&bytes).unwrap(), (7, postings));
         assert!(decode_vector_leaves(&bytes[..bytes.len() - 1]).is_err());
         assert!(decode_vector_leaves(b"KVOF\x01\0\0\0").is_err());
+    }
+
+    #[test]
+    fn format_one_leaves_still_decode() {
+        let mut v1 = Vec::new();
+        put_u32(&mut v1, VECTOR_LEAVES_MAGIC);
+        put_u32(&mut v1, 1);
+        v1.extend_from_slice(&3u64.to_le_bytes());
+        put_u32(&mut v1, 2);
+        put_u32(&mut v1, 8);
+        put_u32(&mut v1, 6);
+        assert_eq!(
+            decode_vector_leaves(&v1).unwrap(),
+            (3, vec![vec![8], vec![6]])
+        );
     }
 }

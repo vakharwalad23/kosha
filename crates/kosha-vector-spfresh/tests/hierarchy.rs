@@ -4,7 +4,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use kosha_vector_spfresh::hierarchy::{compact_aligned, NamespaceIndex, TreeConfig, VectorTree};
+use kosha_vector_spfresh::hierarchy::{
+    compact_aligned, AssignOptions, NamespaceIndex, TreeConfig, VectorTree,
+};
 use kosha_vector_spfresh::{normalize_in_place, ClusterIndexConfig, DeterministicRng};
 
 const DIM: usize = 24;
@@ -156,7 +158,7 @@ fn lire_batches_keep_leaf_ids_stable_and_forwarded() {
 fn remap_lists_old_postings_under_their_successors() {
     let data = mixture(2_000, 30, 7, 0);
     let mut ns = NamespaceIndex::build(&data, leaf_config(), tree_config(8)).unwrap();
-    let old_leaves: Vec<u32> = ns.tree().leaf_ids().to_vec();
+    let old_leaves: Vec<Vec<u32>> = ns.tree().leaf_ids().iter().map(|&l| vec![l]).collect();
     ns.apply_batch(mixture(2_000, 30, 8, 2_000), &[]).unwrap();
     let tree = ns.tree();
     let remap = tree.remap(&old_leaves).unwrap();
@@ -173,8 +175,8 @@ fn aligned_compaction_merges_by_leaf_and_rebalances() {
     let base = mixture(3_000, 40, 9, 0);
     let ns = NamespaceIndex::build(&base, leaf_config(), tree_config(8)).unwrap();
     let mut tree = ns.tree().clone();
-    let flush_a = tree.assign_postings(mixture(1_500, 40, 10, 3_000));
-    let flush_b = tree.assign_postings(mixture(1_500, 40, 11, 4_500));
+    let flush_a = tree.assign_postings(mixture(1_500, 40, 10, 3_000), AssignOptions::default());
+    let flush_b = tree.assign_postings(mixture(1_500, 40, 11, 4_500), AssignOptions::default());
     let base_postings = {
         let members = ns.leaf_members();
         let rows: HashMap<u32, Vec<f32>> = base.iter().cloned().collect();
@@ -182,18 +184,18 @@ fn aligned_compaction_merges_by_leaf_and_rebalances() {
             .into_iter()
             .map(|(leaf, ids)| {
                 (
-                    leaf,
+                    vec![leaf],
                     ids.into_iter().map(|id| (id, rows[&id].clone())).collect(),
                 )
             })
             .collect::<Vec<_>>()
     };
     let mut groups = base_postings;
-    for (leaf, p) in flush_a.into_iter().chain(flush_b) {
-        groups.push((leaf, p.entries));
+    for (leaves, p) in flush_a.into_iter().chain(flush_b) {
+        groups.push((leaves, p.entries));
     }
     let v = tree.version();
-    let (out, delta) = compact_aligned(&mut tree, groups, leaf_config(), true).unwrap();
+    let (out, delta) = compact_aligned(&mut tree, groups, leaf_config(), true, 1).unwrap();
     assert!(
         delta.splits > 0,
         "6000 vectors in leaves sized for 3000 must split"
@@ -207,10 +209,87 @@ fn aligned_compaction_merges_by_leaf_and_rebalances() {
     assert_eq!(ids.len(), 6_000);
     assert_eq!(unique.len(), 6_000);
     let mut leaves = HashSet::new();
-    for (leaf, p) in &out {
-        assert!(tree.contains_leaf(*leaf), "output leaf {leaf} is current");
-        assert!(leaves.insert(*leaf), "one posting per leaf");
+    for (posting_leaves, p) in &out {
+        assert_eq!(posting_leaves.len(), 1, "a rebalanced posting is one leaf");
+        let leaf = posting_leaves[0];
+        assert!(tree.contains_leaf(leaf), "output leaf {leaf} is current");
+        assert!(leaves.insert(leaf), "one posting per leaf");
         assert!(p.entries.len() <= leaf_config().max_posting_size);
     }
     assert_structure(&tree);
+}
+
+#[test]
+fn small_leaf_groups_share_postings_under_one_node() {
+    let base = mixture(4_000, 60, 12, 0);
+    let ns = NamespaceIndex::build(&base, leaf_config(), tree_config(8)).unwrap();
+    let tree = ns.tree();
+    let flush = mixture(400, 60, 13, 4_000);
+    let per_leaf = AssignOptions {
+        beam: tree.leaf_count(),
+        min_posting: 1,
+    };
+    let shared = AssignOptions {
+        beam: tree.leaf_count(),
+        min_posting: 8,
+    };
+    let one = tree.assign_postings(flush.clone(), per_leaf);
+    let grouped = tree.assign_postings(flush, shared);
+    assert!(one.iter().all(|(leaves, _)| leaves.len() == 1));
+    assert!(
+        grouped.len() < one.len(),
+        "{} vs {}",
+        grouped.len(),
+        one.len()
+    );
+    let parent = |leaf: u32| {
+        let slot = tree
+            .parts()
+            .leaf_ids
+            .iter()
+            .position(|&l| l == leaf)
+            .unwrap();
+        tree.parts().leaf_parent[slot]
+    };
+    let mut owner = HashMap::new();
+    for (posting, (leaves, p)) in grouped.iter().enumerate() {
+        assert!(leaves.iter().all(|&l| parent(l) == parent(leaves[0])));
+        for (id, _) in &p.entries {
+            assert!(owner.insert(*id, posting).is_none());
+        }
+    }
+    assert_eq!(owner.len(), 400);
+    // Every vector's own leaf maps to the posting that holds it.
+    let leaves: Vec<Vec<u32>> = grouped.iter().map(|(l, _)| l.clone()).collect();
+    let remap = tree.remap(&leaves).unwrap();
+    for (leaf_list, p) in &one {
+        let reached: Vec<u32> = remap
+            .postings_for(&[(leaf_list[0], 0.0)])
+            .into_iter()
+            .map(|x| x.0)
+            .collect();
+        for (id, _) in &p.entries {
+            assert!(reached.contains(&(owner[id] as u32)));
+        }
+    }
+}
+
+#[test]
+fn a_wider_assignment_beam_never_finds_fewer_exact_leaves() {
+    let base = mixture(4_000, 60, 14, 0);
+    let ns = NamespaceIndex::build(&base, leaf_config(), tree_config(8)).unwrap();
+    let tree = ns.tree();
+    let probe = mixture(500, 60, 15, 4_000);
+    let exact = |beam: usize| {
+        probe
+            .iter()
+            .filter(|(_, v)| {
+                tree.assign_with(v, beam) == tree.route_flat(v, 1).leaves.first().map(|l| l.0)
+            })
+            .count()
+    };
+    let counts: Vec<usize> = [1, 2, 4, 8, tree.leaf_count()].map(exact).to_vec();
+    assert!(counts.windows(2).all(|w| w[0] <= w[1]), "{counts:?}");
+    assert_eq!(counts[4], 500, "a beam over every node is the flat scan");
+    assert!(counts[2] * 2 > 500, "{counts:?}");
 }

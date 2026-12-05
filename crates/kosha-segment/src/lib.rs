@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use kosha_vector_spfresh::hierarchy::{compact_aligned, TreeConfig, VectorTree};
+use kosha_vector_spfresh::hierarchy::{compact_aligned, AssignOptions, TreeConfig, VectorTree};
 
 use instant_distance::{Builder, HnswMap, Point, Search};
 use kosha_core::{
@@ -698,7 +698,7 @@ impl SegmentWriter {
                 centroid: posting.centroid,
                 doc_seqs: (first..first + members.len() as u32).collect(),
                 dropped: 0,
-                leaf: None,
+                leaves: Vec::new(),
             });
         }
         order.extend(rest);
@@ -1844,7 +1844,16 @@ impl SegmentWriter {
                 .map(|(i, p)| (i as u32, p.centroid.clone()))
                 .collect();
             if let Ok(tree) = VectorTree::from_leaves(dim, TreeConfig::default(), leaves, 1) {
-                tree_leaves = Some((Arc::new(tree), (0..postings.len() as u32).collect()));
+                // Tree order on disk, so a beam's neighbouring leaves coalesce.
+                let mut order: Vec<u32> = (0..postings.len() as u32).collect();
+                order.sort_by_key(|&leaf| (tree.leaf_node(leaf), leaf));
+                let mut slots: Vec<Option<kosha_vector_spfresh::PostingSnapshot>> =
+                    postings.into_iter().map(Some).collect();
+                postings = order
+                    .iter()
+                    .map(|&i| slots[i as usize].take().unwrap())
+                    .collect();
+                tree_leaves = Some((Arc::new(tree), order.into_iter().map(|i| vec![i]).collect()));
             }
         }
         build.postings = postings.len();
@@ -1948,13 +1957,13 @@ type EncodedVectorColumn = (
     Vec<u8>,
     Vec<u8>,
     VectorIndexBuild,
-    Option<(Arc<VectorTree>, Vec<u32>)>,
+    Option<(Arc<VectorTree>, Vec<Vec<u32>>)>,
 );
 
 /// A tree-aligned column's postings, before encoding.
 struct AlignedColumn {
     postings: Vec<kosha_vector_spfresh::PostingSnapshot>,
-    leaves: Vec<u32>,
+    leaves: Vec<Vec<u32>>,
     tree: Arc<VectorTree>,
     build: VectorIndexBuild,
 }
@@ -1977,7 +1986,7 @@ fn aligned_postings(
     }
     let (keyed, tree, build) = match seeds.filter(|s| !s.is_empty()) {
         None => (
-            tree.assign_postings(vectors.to_vec()),
+            tree.assign_postings(vectors.to_vec(), AssignOptions::default()),
             Arc::clone(tree),
             VectorIndexBuild::default(),
         ),
@@ -1996,9 +2005,10 @@ fn aligned_postings(
                         }
                     }
                 }
-                match seed.leaf {
-                    Some(leaf) if !members.is_empty() => inputs.push((leaf, members)),
-                    _ => loose.extend(members),
+                if seed.leaves.is_empty() {
+                    loose.extend(members);
+                } else if !members.is_empty() {
+                    inputs.push((seed.leaves.clone(), members));
                 }
             }
             loose.extend(
@@ -2007,12 +2017,13 @@ fn aligned_postings(
                     .map(|i| vectors[i].clone()),
             );
             let inserted = loose.len();
-            for (leaf, p) in tree.assign_postings(loose) {
-                inputs.push((leaf, p.entries));
+            for (leaves, p) in tree.assign_postings(loose, AssignOptions::default()) {
+                inputs.push((leaves, p.entries));
             }
             let mut next = (**tree).clone();
+            let min_posting = AssignOptions::default().min_posting;
             let (keyed, delta) =
-                compact_aligned(&mut next, inputs, config.clone(), rebalance).ok()?;
+                compact_aligned(&mut next, inputs, config.clone(), rebalance, min_posting).ok()?;
             let build = VectorIndexBuild {
                 lire: true,
                 inserted_vectors: inserted,
@@ -2023,7 +2034,7 @@ fn aligned_postings(
             (keyed, Arc::new(next), build)
         }
     };
-    let (leaves, postings): (Vec<u32>, Vec<_>) = keyed.into_iter().unzip();
+    let (leaves, postings): (Vec<Vec<u32>>, Vec<_>) = keyed.into_iter().unzip();
     let profile = radius_profile(&postings, vectors.len());
     Some(AlignedColumn {
         build: VectorIndexBuild {
@@ -2128,9 +2139,9 @@ pub struct VectorSeedPosting {
     /// Non-zero: the centroid is recomputed from the survivors. The sum
     /// over a column's seeds is its tombstone ratio's numerator (#464).
     pub dropped: usize,
-    /// The namespace leaf the input stored this posting under
-    /// (`vector.leaves`), when its column was tree-aligned.
-    pub leaf: Option<u32>,
+    /// The namespace leaves the input stored this posting under
+    /// (`vector.leaves`); empty when its column was not tree-aligned.
+    pub leaves: Vec<u32>,
 }
 
 /// How a column uses the namespace vector tree
@@ -3997,7 +4008,7 @@ mod vector_index_v2_tests {
             centroid: vec![1.0, 0.0],
             doc_seqs,
             dropped,
-            leaf: None,
+            leaves: Vec::new(),
         };
         let group = |postings| SeedGroup {
             postings,
@@ -11368,7 +11379,7 @@ impl SegmentReader {
         dir: &Path,
         footer: &Footer,
         field: &str,
-    ) -> Option<(u64, Vec<u32>)> {
+    ) -> Option<(u64, Vec<Vec<u32>>)> {
         let meta = footer
             .vector_fields
             .as_ref()?

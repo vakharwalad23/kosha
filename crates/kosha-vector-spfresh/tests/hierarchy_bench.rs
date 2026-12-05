@@ -28,7 +28,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use kosha_vector_spfresh::hierarchy::{
-    compact_aligned, LeafGroup, LeafRemap, NamespaceIndex, TreeConfig, VectorTree,
+    compact_aligned, AssignOptions, LeafGroup, LeafRemap, NamespaceIndex, TreeConfig, VectorTree,
 };
 use kosha_vector_spfresh::{
     dot, encode_rabitq, mean_vector, normalize_in_place, ClusterIndex, ClusterIndexConfig,
@@ -322,6 +322,7 @@ struct Point {
     recall: f64,
     postings: f64,
     fragments: f64,
+    reads: f64,
     vectors: f64,
     centroids: f64,
     bytes: f64,
@@ -330,17 +331,30 @@ struct Point {
 }
 
 const POINT_HEADER: &str =
-    "label,budget,recall,postings,fragments,vectors,centroids,bytes,p50_ms,p99_ms";
+    "label,budget,recall,postings,fragments,reads,vectors,centroids,bytes,p50_ms,p99_ms";
+
+/// What one query cost: `fragments` postings read, in `reads` coalesced
+/// ranged reads.
+struct Cost {
+    ids: Vec<u32>,
+    postings: usize,
+    fragments: usize,
+    reads: usize,
+    vectors: usize,
+    centroids: usize,
+    bytes: usize,
+}
 
 impl Point {
     fn csv(&self) -> String {
         format!(
-            "{},{},{:.4},{:.1},{:.1},{:.0},{:.0},{:.0},{:.3},{:.3}",
+            "{},{},{:.4},{:.1},{:.1},{:.1},{:.0},{:.0},{:.0},{:.3},{:.3}",
             self.label,
             self.budget,
             self.recall,
             self.postings,
             self.fragments,
+            self.reads,
             self.vectors,
             self.centroids,
             self.bytes,
@@ -381,11 +395,12 @@ fn summarize(title: &str, points: &[Point], key: Key) -> String {
                 Some(p) => writeln!(
                     s,
                     "  {label} @{t:.2}: budget={} recall={:.4} postings={:.0} fragments={:.0} \
-                     vectors={:.0} centroids={:.0} kb={:.0} p50={:.2}ms p99={:.2}ms",
+                     reads={:.0} vectors={:.0} centroids={:.0} kb={:.0} p50={:.2}ms p99={:.2}ms",
                     p.budget,
                     p.recall,
                     p.postings,
                     p.fragments,
+                    p.reads,
                     p.vectors,
                     p.centroids,
                     p.bytes / 1024.0,
@@ -403,32 +418,74 @@ fn summarize(title: &str, points: &[Point], key: Key) -> String {
 
 // ---------------------------------------------------------------- shapes
 
+/// kosha-server merges ranged reads of one file closer than this
+/// (`doc_spans` `coalesce_gap`).
+const COALESCE_GAP: u64 = 64 * 1024;
+
+/// Ranged reads for postings `sorted` (ascending) of a layout where posting
+/// `i` spans bytes `off[i]..off[i + 1]`; `same_file` says whether two
+/// postings are in one file.
+fn coalesced_reads(
+    sorted: &[usize],
+    off: &[u64],
+    same_file: impl Fn(usize, usize) -> bool,
+) -> usize {
+    let breaks = sorted
+        .windows(2)
+        .filter(|w| !same_file(w[0], w[1]) || off[w[1]] - off[w[0] + 1] > COALESCE_GAP)
+        .count();
+    breaks + usize::from(!sorted.is_empty())
+}
+
 /// kosha today: every segment clusters itself; a query ranks every
 /// segment's centroids by raw distance (#458) under one global budget.
 struct Segmented {
     dim: usize,
     centroids: Vec<f32>,
     members: Vec<Vec<u32>>,
+    /// Segment of each posting, and posting byte offsets across segments.
+    segment: Vec<u32>,
+    off: Vec<u64>,
+}
+
+struct Probe {
+    ids: Vec<u32>,
+    vectors: usize,
+    fragments: usize,
+    reads: usize,
+    centroids: usize,
 }
 
 impl Segmented {
-    fn build(data: &Data, segments: &[Vec<u32>], cfg: &ClusterIndexConfig) -> Self {
-        let mut s = Self {
-            dim: data.dim,
+    fn new(dim: usize) -> Self {
+        Self {
+            dim,
             centroids: Vec::new(),
             members: Vec::new(),
-        };
+            segment: Vec::new(),
+            off: vec![0],
+        }
+    }
+
+    fn build(data: &Data, segments: &[Vec<u32>], cfg: &ClusterIndexConfig) -> Self {
+        let mut s = Self::new(data.dim);
         for seg in segments {
             s.add(postings_of(data, &clustered(data, seg, cfg)));
         }
         s
     }
 
+    /// Adds one segment's postings.
     fn add(&mut self, postings: Vec<PostingSnapshot>) {
+        let seg = self.segment.last().map_or(0, |s| s + 1);
+        let entry = (self.dim * 4 + 4) as u64;
         for p in postings {
             self.centroids.extend(unit(p.centroid));
+            let last = *self.off.last().unwrap();
+            self.off.push(last + p.entries.len() as u64 * entry);
             self.members
                 .push(p.entries.into_iter().map(|e| e.0).collect());
+            self.segment.push(seg);
         }
     }
 
@@ -436,7 +493,7 @@ impl Segmented {
         self.members.len()
     }
 
-    fn search(&self, data: &Data, q: &[f32], budget: usize, dead: &[bool]) -> (Vec<u32>, usize) {
+    fn search(&self, data: &Data, q: &[f32], budget: usize, dead: &[bool]) -> Probe {
         let mut ranked: Vec<(f32, u32)> = self
             .centroids
             .chunks_exact(self.dim)
@@ -448,45 +505,63 @@ impl Segmented {
             ranked.select_nth_unstable_by(b - 1, |a, b| a.0.total_cmp(&b.0));
         }
         let mut top = TopK::new(K);
-        let mut scanned = 0;
+        let mut vectors = 0;
         for &(_, p) in &ranked[..b] {
             for &id in &self.members[p as usize] {
                 if !dead[id as usize] {
-                    scanned += 1;
+                    vectors += 1;
                     top.push(id, dot(q, data.row(id)));
                 }
             }
         }
-        (top.ids(), scanned)
+        let mut chosen: Vec<usize> = ranked[..b].iter().map(|&(_, p)| p as usize).collect();
+        chosen.sort_unstable();
+        let reads = coalesced_reads(&chosen, &self.off, |a, b| {
+            self.segment[a] == self.segment[b]
+        });
+        Probe {
+            ids: top.ids(),
+            vectors,
+            fragments: b,
+            reads,
+            centroids: self.len(),
+        }
     }
 }
 
 /// Leaf-aligned segments: one namespace tree; each segment stores its
-/// vectors as postings keyed by the leaf id current when it was written.
+/// vectors as postings keyed by the leaves current when it was written.
 struct Aligned {
     tree: VectorTree,
-    /// Per segment: (leaf id written, members).
-    segments: Vec<Vec<(u32, Vec<u32>)>>,
+    /// Per segment, in on-disk order: (leaves the posting holds, members).
+    segments: Vec<Vec<(Vec<u32>, Vec<u32>)>>,
 }
 
-struct AlignedQuery {
-    ids: Vec<u32>,
-    vectors: usize,
-    fragments: usize,
-    centroids: usize,
+/// What kosha-query keeps per segment for a tree version: the leaf remap,
+/// plus posting byte offsets for the read count.
+struct SegmentView {
+    remap: LeafRemap,
+    off: Vec<u64>,
 }
 
 impl Aligned {
-    /// Each segment's leaf remap, built once per tree version as kosha-query
-    /// caches it.
-    fn remaps(&self) -> Vec<LeafRemap> {
+    fn views(&self, dim: usize) -> Vec<SegmentView> {
+        let entry = (dim * 4 + 4) as u64;
         self.segments
             .iter()
             .map(|seg| {
-                let leaf_ids: Vec<u32> = seg.iter().map(|p| p.0).collect();
-                self.tree
-                    .remap(&leaf_ids)
-                    .expect("forward table covers the segment")
+                let leaves: Vec<Vec<u32>> = seg.iter().map(|p| p.0.clone()).collect();
+                let mut off = vec![0u64];
+                for (_, ids) in seg {
+                    off.push(off.last().unwrap() + ids.len() as u64 * entry);
+                }
+                SegmentView {
+                    remap: self
+                        .tree
+                        .remap(&leaves)
+                        .expect("forward table covers the segment"),
+                    off,
+                }
             })
             .collect()
     }
@@ -498,32 +573,52 @@ impl Aligned {
         leaves: usize,
         dead: &[bool],
         flat: bool,
-        remaps: &[LeafRemap],
-    ) -> AlignedQuery {
+        views: &[SegmentView],
+    ) -> Probe {
         let routed = if flat {
             self.tree.route_flat(q, leaves)
         } else {
             self.tree.route(q, leaves)
         };
         let mut top = TopK::new(K);
-        let (mut vectors, mut fragments) = (0, 0);
-        for (seg, remap) in self.segments.iter().zip(remaps) {
-            for (p, _) in remap.postings_for(&routed.leaves) {
-                fragments += 1;
-                for &id in &seg[p as usize].1 {
+        let (mut vectors, mut fragments, mut reads) = (0, 0, 0);
+        for (seg, view) in self.segments.iter().zip(views) {
+            let mut chosen: Vec<usize> = view
+                .remap
+                .postings_for(&routed.leaves)
+                .into_iter()
+                .map(|(p, _)| p as usize)
+                .collect();
+            fragments += chosen.len();
+            for &p in &chosen {
+                for &id in &seg[p].1 {
                     if !dead[id as usize] {
                         vectors += 1;
                         top.push(id, dot(q, data.row(id)));
                     }
                 }
             }
+            chosen.sort_unstable();
+            reads += coalesced_reads(&chosen, &view.off, |_, _| true);
         }
-        AlignedQuery {
+        Probe {
             ids: top.ids(),
             vectors,
             fragments,
+            reads,
             centroids: routed.scored,
         }
+    }
+
+    /// A segment written by a flush (or a compaction that does not
+    /// rebalance) from `postings`.
+    fn push_segment(&mut self, postings: Vec<(Vec<u32>, PostingSnapshot)>) {
+        self.segments.push(
+            postings
+                .into_iter()
+                .map(|(leaves, p)| (leaves, p.entries.into_iter().map(|e| e.0).collect()))
+                .collect(),
+        );
     }
 }
 
@@ -619,28 +714,49 @@ fn budgets(total: usize) -> Vec<usize> {
     v
 }
 
+/// A [`Cost`] of single-file leaf scans: one read per posting.
+fn cost(
+    ids: Vec<u32>,
+    postings: usize,
+    fragments: usize,
+    vectors: usize,
+    centroids: usize,
+    bytes: usize,
+) -> Cost {
+    Cost {
+        ids,
+        postings,
+        fragments,
+        reads: fragments,
+        vectors,
+        centroids,
+        bytes,
+    }
+}
+
 /// Runs `f` for every query, timing each, and folds the results.
 fn measure(
     data: &Data,
     gt: &[Vec<u32>],
     label: &str,
     budget: usize,
-    f: impl Fn(&[f32]) -> (Vec<u32>, usize, usize, usize, usize, usize),
+    f: impl Fn(&[f32]) -> Cost,
 ) -> Point {
     let nq = data.nq();
     let mut lat = Vec::with_capacity(nq);
-    let mut sums = [0f64; 6];
+    let mut sums = [0f64; 7];
     for (q, truth) in gt.iter().enumerate().take(nq) {
         let t = Instant::now();
-        let (ids, postings, fragments, vectors, centroids, bytes) = f(data.query(q));
+        let c = f(data.query(q));
         lat.push(t.elapsed().as_secs_f64() * 1e3);
         for (s, v) in sums.iter_mut().zip([
-            recall(&ids, truth),
-            postings as f64,
-            fragments as f64,
-            vectors as f64,
-            centroids as f64,
-            bytes as f64,
+            recall(&c.ids, truth),
+            c.postings as f64,
+            c.fragments as f64,
+            c.reads as f64,
+            c.vectors as f64,
+            c.centroids as f64,
+            c.bytes as f64,
         ]) {
             *s += v;
         }
@@ -652,9 +768,10 @@ fn measure(
         recall: m(0),
         postings: m(1),
         fragments: m(2),
-        vectors: m(3),
-        centroids: m(4),
-        bytes: m(5),
+        reads: m(3),
+        vectors: m(4),
+        centroids: m(5),
+        bytes: m(6),
         p50_ms: percentile(lat.clone(), 0.5),
         p99_ms: percentile(lat, 0.99),
     }
@@ -667,20 +784,21 @@ fn segmented_curve(
     s: &Segmented,
     dead: &[bool],
 ) -> Vec<Point> {
-    let entry = (data.dim * 4 + 4) as f64;
+    let entry = data.dim * 4 + 4;
     budgets(s.len())
         .into_iter()
         .map(|b| {
             measure(data, gt, label, b, |q| {
-                let (ids, scanned) = s.search(data, q, b, dead);
-                (
-                    ids,
-                    b,
-                    b,
-                    scanned,
-                    s.len(),
-                    (scanned as f64 * entry) as usize,
-                )
+                let p = s.search(data, q, b, dead);
+                Cost {
+                    ids: p.ids,
+                    postings: b,
+                    fragments: p.fragments,
+                    reads: p.reads,
+                    vectors: p.vectors,
+                    centroids: p.centroids,
+                    bytes: p.vectors * entry,
+                }
             })
         })
         .collect()
@@ -694,27 +812,31 @@ fn aligned_curve(
     dead: &[bool],
     flat: bool,
 ) -> Vec<Point> {
-    let entry = (data.dim * 4 + 4) as f64;
-    let remaps = a.remaps();
+    let entry = data.dim * 4 + 4;
+    let views = a.views(data.dim);
     budgets(a.tree.leaf_count())
         .into_iter()
         .map(|b| {
             measure(data, gt, label, b, |q| {
-                let r = a.search(data, q, b, dead, flat, &remaps);
-                (
-                    r.ids,
-                    b,
-                    r.fragments,
-                    r.vectors,
-                    r.centroids,
-                    (r.vectors as f64 * entry) as usize,
-                )
+                let p = a.search(data, q, b, dead, flat, &views);
+                Cost {
+                    ids: p.ids,
+                    postings: b,
+                    fragments: p.fragments,
+                    reads: p.reads,
+                    vectors: p.vectors,
+                    centroids: p.centroids,
+                    bytes: p.vectors * entry,
+                }
             })
         })
         .collect()
 }
 
+/// The leaf-aligned layout of `segments` under `ns`'s leaves, each segment's
+/// postings in tree order as the writer lays them out.
 fn aligned_from_namespace(ns: &NamespaceIndex, segments: &[Vec<u32>]) -> Aligned {
+    let tree = ns.tree().clone();
     let owner: HashMap<u32, u32> = ns
         .leaf_members()
         .into_iter()
@@ -727,15 +849,13 @@ fn aligned_from_namespace(ns: &NamespaceIndex, segments: &[Vec<u32>]) -> Aligned
             for id in seg {
                 by_leaf.entry(owner[id]).or_default().push(*id);
             }
-            let mut v: Vec<(u32, Vec<u32>)> = by_leaf.into_iter().collect();
-            v.sort_unstable_by_key(|p| p.0);
+            let mut v: Vec<(Vec<u32>, Vec<u32>)> =
+                by_leaf.into_iter().map(|(l, ids)| (vec![l], ids)).collect();
+            v.sort_unstable_by_key(|p| (tree.leaf_node(p.0[0]), p.0[0]));
             v
         })
         .collect();
-    Aligned {
-        tree: ns.tree().clone(),
-        segments,
-    }
+    Aligned { tree, segments }
 }
 
 fn write_points(data: &Data, name: &str, points: &[Point], extra: &str, key: Key) {
@@ -871,9 +991,23 @@ fn churn(drift: bool) {
         ns.tree().leaf_count()
     )
     .unwrap();
-    let mut aligned = aligned_from_namespace(&ns, std::slice::from_ref(&w.initial));
-
-    let (mut flush_ms, mut lire_ms, mut assign_ms) = (Vec::new(), Vec::new(), Vec::new());
+    // Leaf-aligned flushes at several `min_posting`s (1: one posting per
+    // leaf); the min_posting 1 layout feeds the merges below.
+    let query_beam = AssignOptions {
+        beam: tree_config().min_beam,
+        min_posting: 1,
+    };
+    let mins = [1usize, 4, 16];
+    let mut variants: Vec<Aligned> = mins
+        .iter()
+        .map(|_| aligned_from_namespace(&ns, std::slice::from_ref(&w.initial)))
+        .collect();
+    let mut ms: Vec<Vec<f64>> = vec![Vec::new(); 3 + mins.len()];
+    let mut time = |slot: usize, f: &mut dyn FnMut()| {
+        let t = Instant::now();
+        f();
+        ms[slot].push(t.elapsed().as_secs_f64() * 1e3);
+    };
     for (ins, del) in &w.flushes {
         for &id in del {
             dead[id as usize] = true;
@@ -881,28 +1015,33 @@ fn churn(drift: bool) {
         for &id in ins {
             dead[id as usize] = false;
         }
-        let t = Instant::now();
-        let snap = ClusterIndex::build(&data.rows(ins.iter().copied()), cfg.clone())
-            .unwrap()
-            .snapshot();
-        flush_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        let rows = data.rows(ins.iter().copied());
+        let mut snap = Vec::new();
+        time(0, &mut || {
+            snap = ClusterIndex::build(&rows, cfg.clone()).unwrap().snapshot()
+        });
         kosha_segments.push(
             snap.iter()
                 .map(|p| p.entries.iter().map(|e| e.0).collect())
                 .collect(),
         );
         kosha.add(snap);
-        let t = Instant::now();
-        let delta = ns.apply_batch(data.rows(ins.iter().copied()), del).unwrap();
-        lire_ms.push(t.elapsed().as_secs_f64() * 1e3);
-        let t = Instant::now();
-        let seg = aligned.tree.assign_postings(data.rows(ins.iter().copied()));
-        aligned.segments.push(
-            seg.into_iter()
-                .map(|(l, p)| (l, p.entries.into_iter().map(|e| e.0).collect()))
-                .collect(),
-        );
-        assign_ms.push(t.elapsed().as_secs_f64() * 1e3);
+        let mut delta = Default::default();
+        time(1, &mut || {
+            delta = ns.apply_batch(rows.clone(), del).unwrap()
+        });
+        time(2, &mut || {
+            variants[0].tree.assign_postings(rows.clone(), query_beam);
+        });
+        for (i, (&min_posting, a)) in mins.iter().zip(&mut variants).enumerate() {
+            let options = AssignOptions {
+                min_posting,
+                ..AssignOptions::default()
+            };
+            time(3 + i, &mut || {
+                a.push_segment(a.tree.assign_postings(rows.clone(), options))
+            });
+        }
         writeln!(
             extra,
             "flush: lire splits={} merges={} tree_version={}",
@@ -913,15 +1052,28 @@ fn churn(drift: bool) {
         .unwrap();
     }
     let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
-    writeln!(
+    write!(
         extra,
-        "per flush of {}: segment build {:.0} ms, lire apply {:.0} ms, aligned assign {:.0} ms",
+        "per flush of {}: segment build {:.0} ms, lire apply {:.0} ms, assign at the query \
+         beam ({}) {:.0} ms",
         w.flushes[0].0.len(),
-        mean(&flush_ms),
-        mean(&lire_ms),
-        mean(&assign_ms)
+        mean(&ms[0]),
+        mean(&ms[1]),
+        query_beam.beam,
+        mean(&ms[2]),
     )
     .unwrap();
+    for (i, (min_posting, a)) in mins.iter().zip(&variants).enumerate() {
+        let postings = a.segments[1..].iter().map(Vec::len).sum::<usize>() / w.flushes.len();
+        write!(
+            extra,
+            ", beam {} min_posting {min_posting} {:.0} ms ({postings} postings)",
+            AssignOptions::default().beam,
+            mean(&ms[3 + i])
+        )
+        .unwrap();
+    }
+    writeln!(extra).unwrap();
 
     let live: Vec<u32> = (0..data.n() as u32)
         .filter(|&i| !dead[i as usize])
@@ -931,18 +1083,82 @@ fn churn(drift: bool) {
     let lire = aligned_from_namespace(&ns, std::slice::from_ref(&live));
     points.extend(aligned_curve(&data, &gt, "lire-tree", &lire, &dead, false));
     drop((lire, ns));
+    for (min_posting, a) in mins.iter().zip(&variants) {
+        let label = format!("aligned/1+10-m{min_posting}");
+        points.extend(aligned_curve(&data, &gt, &label, a, &dead, false));
+    }
+    variants.truncate(1);
+    let aligned = variants.pop().unwrap();
+
+    let deleted: HashSet<u32> = (0..data.n() as u32).filter(|&i| dead[i as usize]).collect();
+    // Today's tiered merge of the ten flush segments: adopt, absorb, LIRE.
+    let inputs = kosha_segments[1..]
+        .iter()
+        .map(|seg| compaction::Input::Postings(postings_of(&data, seg)))
+        .collect();
+    let t = Instant::now();
+    let tail = compaction::lire_merge(inputs, &deleted, &cfg);
+    let kosha_tail_ms = t.elapsed().as_secs_f64() * 1e3;
+    let mut kosha_tail = Segmented::new(data.dim);
+    kosha_tail.add(postings_of(&data, &kosha_segments[0]));
+    kosha_tail.add(tail.snapshot());
+    drop(tail);
+    writeln!(
+        extra,
+        "kosha flush segments merged (adopt + absorb + LIRE): {kosha_tail_ms:.0} ms"
+    )
+    .unwrap();
+    points.extend(segmented_curve(&data, &gt, "kosha/1+1", &kosha_tail, &dead));
+    drop(kosha_tail);
+
+    let groups_of = |segments: &[Vec<(Vec<u32>, Vec<u32>)>]| -> Vec<LeafGroup> {
+        segments
+            .iter()
+            .flatten()
+            .map(|(leaves, ids)| {
+                let live = ids.iter().copied().filter(|&id| !dead[id as usize]);
+                (leaves.clone(), data.rows(live))
+            })
+            .filter(|(_, m)| !m.is_empty())
+            .collect()
+    };
+
+    // The ten flush segments merged by leaf, no LIRE: what a small tiered
+    // compaction does to aligned segments.
+    let t = Instant::now();
+    let mut tail_tree = aligned.tree.clone();
+    let (tail, _) = compact_aligned(
+        &mut tail_tree,
+        groups_of(&aligned.segments[1..]),
+        cfg.clone(),
+        false,
+        AssignOptions::default().min_posting,
+    )
+    .unwrap();
+    let tail_ms = t.elapsed().as_secs_f64() * 1e3;
+    let mut merged_tail = Aligned {
+        tree: tail_tree,
+        segments: vec![aligned.segments[0].clone()],
+    };
+    merged_tail.push_segment(tail);
+    writeln!(
+        extra,
+        "flush segments merged by leaf (no LIRE): {tail_ms:.0} ms, {} postings",
+        merged_tail.segments[1].len()
+    )
+    .unwrap();
     points.extend(aligned_curve(
         &data,
         &gt,
-        "aligned/1+10",
-        &aligned,
+        "aligned/1+1",
+        &merged_tail,
         &dead,
         false,
     ));
+    drop(merged_tail);
 
     // Today's full compaction of the same 11 segments: adopt the largest
     // input's postings, absorb the others, LIRE rebalance.
-    let deleted: HashSet<u32> = (0..data.n() as u32).filter(|&i| dead[i as usize]).collect();
     let inputs = kosha_segments
         .iter()
         .map(|seg| compaction::Input::Postings(postings_of(&data, seg)))
@@ -950,11 +1166,7 @@ fn churn(drift: bool) {
     let t = Instant::now();
     let merged = compaction::lire_merge(inputs, &deleted, &cfg);
     let kosha_compact_ms = t.elapsed().as_secs_f64() * 1e3;
-    let mut kosha_compacted = Segmented {
-        dim: data.dim,
-        centroids: Vec::new(),
-        members: Vec::new(),
-    };
+    let mut kosha_compacted = Segmented::new(data.dim);
     kosha_compacted.add(merged.snapshot());
     drop(merged);
     writeln!(
@@ -974,20 +1186,15 @@ fn churn(drift: bool) {
 
     // A full compaction of the aligned segments: merge by leaf, then LIRE.
     let t = Instant::now();
-    let groups: Vec<LeafGroup> = aligned
-        .segments
-        .iter()
-        .flatten()
-        .map(|(leaf, ids)| {
-            (
-                *leaf,
-                data.rows(ids.iter().copied().filter(|&id| !dead[id as usize])),
-            )
-        })
-        .filter(|(_, m)| !m.is_empty())
-        .collect();
     let mut tree = aligned.tree.clone();
-    let (out, delta) = compact_aligned(&mut tree, groups, cfg.clone(), true).unwrap();
+    let (out, delta) = compact_aligned(
+        &mut tree,
+        groups_of(&aligned.segments),
+        cfg.clone(),
+        true,
+        1,
+    )
+    .unwrap();
     writeln!(
         extra,
         "aligned full compaction: {:.0} ms, splits={} merges={}, leaves {} -> {}",
@@ -998,13 +1205,11 @@ fn churn(drift: bool) {
         tree.leaf_count()
     )
     .unwrap();
-    let compacted = Aligned {
+    let mut compacted = Aligned {
         tree,
-        segments: vec![out
-            .into_iter()
-            .map(|(l, p)| (l, p.entries.into_iter().map(|e| e.0).collect()))
-            .collect()],
+        segments: Vec::new(),
     };
+    compacted.push_segment(out);
     points.extend(aligned_curve(
         &data,
         &gt,
@@ -1207,7 +1412,7 @@ fn rabitq() {
                     top.push(id, dot(q, data.row(id)));
                 }
             }
-            (top.ids(), b, b, n, r.scored, n * entry_f32)
+            cost(top.ids(), b, b, n, r.scored, n * entry_f32)
         }));
         points.push(measure(&data, &data.gt, "rabitq", b, |q| {
             let r = tree.route(q, b);
@@ -1237,7 +1442,7 @@ fn rabitq() {
                     top.push(id, dot(q, data.row(id)));
                 }
             }
-            (
+            cost(
                 top.ids(),
                 b,
                 b,
@@ -1347,7 +1552,7 @@ fn filtering() {
                             }
                         }
                     }
-                    (top.ids(), take, take, n, r.scored, bytes)
+                    cost(top.ids(), take, take, n, r.scored, bytes)
                 },
             ));
             points.push(measure(
@@ -1379,7 +1584,7 @@ fn filtering() {
                                     top.push(id, dot(q, data.row(id)));
                                 }
                             }
-                            return (top.ids(), hits.len(), hits.len(), n, r.scored, bytes);
+                            return cost(top.ids(), hits.len(), hits.len(), n, r.scored, bytes);
                         }
                         wanted = (wanted * 2).min(leaves);
                     }
@@ -1397,7 +1602,7 @@ fn filtering() {
                     }
                 }
             }
-            (top.ids(), 0, 0, 0, 0, 0)
+            cost(top.ids(), 0, 0, 0, 0, 0)
         });
         writeln!(extra, "{mode}/{sel}: #252 policy (5% / selectivity = {policy} leaves) recall {:.4}; leaves with a match {}/{leaves}", p.recall, index.len()).unwrap();
     }
@@ -1456,4 +1661,47 @@ fn cold_path_model() {
         parts.levels.len(),
         parts.levels.len() + 2
     );
+}
+
+// ---------------------------------------------------------------- flush assignment
+
+/// Leaf assignment beam: the tree of the 150k churn build, the first
+/// flush's 5k inserts, each assigned with a beam of 1..32 upper nodes per
+/// level against the exact nearest leaf.
+#[test]
+#[ignore]
+fn assign_beam() {
+    let data = load();
+    println!("{} {}", data.name, environment());
+    let w = churn_workload(&data, false);
+    let ns = namespace(&data, &w.initial, &leaf_config(data.dim));
+    let tree = ns.tree();
+    let rows = data.rows(w.flushes[0].0.iter().copied());
+    let t = Instant::now();
+    let exact: Vec<Option<u32>> = rows
+        .iter()
+        .map(|(_, v)| {
+            tree.route_flat(&unit(v.clone()), 1)
+                .leaves
+                .first()
+                .map(|l| l.0)
+        })
+        .collect();
+    let flat_ms = t.elapsed().as_secs_f64() * 1e3;
+    let mut csv = Csv::new(&data, "assign_beam", "beam,ms_per_5k,exact_share,leaves");
+    csv.row(format!("flat,{flat_ms:.1},1.0000,{}", tree.leaf_count()));
+    for beam in [1usize, 2, 4, 8, 16, 32] {
+        let t = Instant::now();
+        let got: Vec<Option<u32>> = rows
+            .iter()
+            .map(|(_, v)| tree.assign_with(v, beam))
+            .collect();
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        let hits = got.iter().zip(&exact).filter(|(a, b)| a == b).count();
+        csv.row(format!(
+            "{beam},{ms:.1},{:.4},{}",
+            hits as f64 / rows.len() as f64,
+            tree.leaf_count()
+        ));
+    }
 }

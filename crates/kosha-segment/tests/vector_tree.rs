@@ -83,7 +83,7 @@ fn seeds(dir: &Path, offset: u32) -> Vec<VectorSeedPosting> {
             centroid: p.centroid,
             doc_seqs: p.doc_seqs.iter().map(|d| d + offset).collect(),
             dropped: 0,
-            leaf: leaves.as_ref().map(|l| l[i]),
+            leaves: leaves.as_ref().map_or_else(Vec::new, |l| l[i].clone()),
         })
         .collect()
 }
@@ -103,7 +103,8 @@ fn bootstrap_flush_and_compaction_keep_postings_keyed_by_leaf() {
     assert!(meta(&footer).tree_object);
     let (version, leaves) = SegmentReader::vector_posting_leaves(&base, &footer, "emb").unwrap();
     assert_eq!(version, 1);
-    assert_eq!(leaves, (0..tree.leaf_count() as u32).collect::<Vec<_>>());
+    let expected: Vec<Vec<u32>> = (0..tree.leaf_count() as u32).map(|i| vec![i]).collect();
+    assert_eq!(leaves, expected);
     let stored = SegmentReader::vector_tree(&base, &footer, "emb")
         .unwrap()
         .unwrap();
@@ -114,7 +115,7 @@ fn bootstrap_flush_and_compaction_keep_postings_keyed_by_leaf() {
     let flush = temp_dir("flush");
     let (footer, _) = write(
         &flush,
-        3_000..3_600,
+        3_000..3_150,
         Some(plan(Some(Arc::clone(&tree)), false)),
         vec![],
     );
@@ -125,11 +126,22 @@ fn bootstrap_flush_and_compaction_keep_postings_keyed_by_leaf() {
     let reader = SegmentReader::open(flush.clone()).unwrap();
     let layout = reader.vector_posting_layout("emb").unwrap().unwrap();
     assert_eq!(layout.postings.len(), flush_leaves.len());
-    for (p, leaf) in layout.postings.iter().zip(&flush_leaves) {
-        let c = tree.leaf_centroid(*leaf).unwrap();
-        let err: f32 = p.centroid.iter().zip(c).map(|(a, b)| (a - b).abs()).sum();
-        assert!(err < 1e-4, "posting centroid is its leaf's");
+    let parent = |leaf: u32| {
+        let parts = tree.parts();
+        parts.leaf_parent[parts.leaf_ids.iter().position(|&l| l == leaf).unwrap()]
+    };
+    for (p, leaves) in layout.postings.iter().zip(&flush_leaves) {
+        if let [leaf] = leaves.as_slice() {
+            let c = tree.leaf_centroid(*leaf).unwrap();
+            let err: f32 = p.centroid.iter().zip(c).map(|(a, b)| (a - b).abs()).sum();
+            assert!(err < 1e-4, "a one-leaf posting is centred on its leaf");
+        }
+        assert!(leaves.iter().all(|&l| parent(l) == parent(leaves[0])));
     }
+    assert!(
+        flush_leaves.iter().any(|l| l.len() > 1),
+        "150 vectors over the tree's leaves leave some too small to stand alone"
+    );
 
     // Routed through the tree, the flush segment answers a planned probe.
     let q = vector(3_123);
@@ -163,7 +175,7 @@ fn bootstrap_flush_and_compaction_keep_postings_keyed_by_leaf() {
     let out = temp_dir("out");
     let (footer, next) = write(
         &out,
-        0..3_600,
+        0..3_150,
         Some(plan(Some(Arc::clone(&tree)), true)),
         vec![seeds(&base, 0), seeds(&flush, 3_000)],
     );
@@ -171,7 +183,7 @@ fn bootstrap_flush_and_compaction_keep_postings_keyed_by_leaf() {
     assert!(meta(&footer).tree_object);
     assert_eq!(meta(&footer).tree_version, Some(next.version()));
     let (_, out_leaves) = SegmentReader::vector_posting_leaves(&out, &footer, "emb").unwrap();
-    assert!(out_leaves.iter().all(|l| next.contains_leaf(*l)));
+    assert!(out_leaves.iter().flatten().all(|l| next.contains_leaf(*l)));
     assert_eq!(
         out_leaves.iter().collect::<HashSet<_>>().len(),
         out_leaves.len()
@@ -184,7 +196,7 @@ fn bootstrap_flush_and_compaction_keep_postings_keyed_by_leaf() {
         .flat_map(|p| p.doc_seqs.clone())
         .collect();
     all.sort_unstable();
-    assert_eq!(all, (0..3_600).collect::<Vec<_>>());
+    assert_eq!(all, (0..3_150).collect::<Vec<_>>());
     // The v1 flush segment still resolves under the new tree.
     assert!(next.remap(&flush_leaves).is_some());
     // And it reads as an ordinary segment.
