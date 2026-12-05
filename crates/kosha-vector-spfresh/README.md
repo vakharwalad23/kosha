@@ -268,8 +268,14 @@ In kosha (`KOSHA_VECTOR_TREE`, `KOSHA_KNN_TREE_ROUTING`, both off): the
 first compaction holding at least half the namespace builds tree version 1
 from its postings and stores it in its output segment (`vector.tree`);
 flushes assign each vector to the leaf the tree routes it to instead of
-clustering; compactions merge by leaf; every aligned column has a
-`vector.leaves` sidecar (one leaf id per posting). A kNN routes the tree
+clustering (an assignment beam of `ASSIGN_BEAM` = 4 upper nodes, and leaves
+with fewer than `MIN_SHARED_POSTING` = 4 members share a posting with the
+nearest one under the same level-0 node); compactions merge by leaf and
+write postings in tree order so the ones a query beam picks together
+coalesce into one ranged read; every aligned column has a `vector.leaves`
+sidecar (the leaves of each posting). The tree object leaves out the
+centroids of leaves its segment stores as one-leaf postings and reads them
+from `vector.offsets` instead. A kNN routes the tree
 once and each segment probes the postings of the chosen leaves. The
 current tree is the newest one a listed segment carries, so manifest CAS
 orders tree versions; a segment written under an older version is read
@@ -294,12 +300,22 @@ recall 0.95 and reaches 0.958 at the 5% budget; leaf-aligned flushes with
 no compaction scan 4,473 and reach 0.971, the same as a rebuild from
 scratch (4,539, 0.971). With drifting inserts the aligned and LIRE-kept
 leaves stay within 0.5 points of a rebuild at the 5% budget (0.971 vs
-0.976) but need about 34% more vectors for 0.98. A full compaction closes
-most of the gap for today's layout: its LIRE merge (adopt, absorb,
-rebalance) reaches 0.971 and needs 4,959 vectors for 0.95, against 0.972
-and 4,520 for the aligned merge. The aligned merge of the 11 segments takes
-1.3 s against 2.4 s; assigning a 5k flush to leaves takes 1.2 s against
-0.45 s to cluster it.
+0.976) but need about 34% more vectors for 0.98.
+
+Write side, same run: assigning a 5k flush to leaves takes 0.19 s against
+0.45 s to cluster it (the query beam, 32, took 1.2 s; beam 4 puts 96% of
+vectors on their exact nearest leaf with no measurable recall change).
+Merging the ten flush segments by leaf takes 57 ms against 2,971 ms for
+today's merge of them (adopt, absorb, LIRE), and the two merged layouts
+cost about the same to query: 4,796 vs 4,626 vectors, 66 vs 50 coalesced
+reads and 2.86 vs 2.62 ms at recall 0.95 (0.972 vs 0.969 at the 5%
+budget). A full compaction of all eleven takes 1.2 s aligned against
+2.4 s, after which recall is 0.972 vs 0.971.
+
+Postings per 5k flush and query cost at recall 0.95 before any merge, by
+`min_posting`: 1: 1,128 postings, 4,498 vectors, 228 reads; 4: 570, 5,249,
+204; 16: 161, 8,299, 149 (today: ~70 postings per flush, 8,098 vectors, 84
+reads).
 
 Routing 120k leaves (about 10M vectors) to a 6,000-leaf budget: a flat
 scan takes 20.7 ms; the orthant directory (`namespace_centroids`) cannot
@@ -311,13 +327,13 @@ RaBitQ codes on the tree's leaves with error-bound rescoring returned the
 same recall as f32 at every budget, 2.2x faster at 0.90, 2.8x at 0.95 and
 3.1x at 0.98, reading 12-20x fewer bytes (NEON LUT kernel).
 
-Costs and limits: a leaf-aligned segment has one small posting per leaf it
-touches (a 1k-document flush touches most leaves), so the number of
-postings a query reads grows with segments x leaves; and the f32 tree is
-`leaves x dim x 4` bytes (19 MB at 200k, about 1 GB at 10M), read whole by
-a cold node. Against MinIO a cold routed kNN took 3 object-store round
-trips, as before, with the tree and leaf sidecars in the same batch as the
-offsets files.
+Costs and limits: until flush segments are merged, a query reads more,
+smaller postings than today (204 vs 84 reads at recall 0.95 above), so
+merge aligned flush segments early; it is cheap. Against MinIO (20k
+vectors, empty cache per query) a cold routed kNN takes 3 object-store
+round trips like today: 29.1 vs 21.2 ms and 4.3 vs 2.0 MB with eight
+unmerged flush segments, 12.3 vs 13.1 ms and 2.0 vs 1.9 MB once they are
+merged. Recall over 200 queries there: 0.9215 vs 0.9240.
 
 ## Concept to code
 
