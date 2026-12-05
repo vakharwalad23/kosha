@@ -753,6 +753,11 @@ pub struct Indexer {
     doc_id_fetcher: OnceLock<Arc<dyn DocIdFetcher>>,
     deletes_loader: Mutex<Option<Arc<DeletesLoader>>>,
     deletes_loads: std::sync::atomic::AtomicU64,
+    /// Key vector postings by the namespace vector tree; see
+    /// [`Indexer::with_vector_tree`]. Default from `KOSHA_VECTOR_TREE` (off).
+    vector_tree: bool,
+    /// Decoded namespace vector trees (`KOSHA_VECTOR_TREE`, off by default).
+    vector_trees: kosha_segment::vector_tree::VectorTreeCache,
 }
 
 impl Indexer {
@@ -843,6 +848,8 @@ impl Indexer {
             doc_id_fetcher: OnceLock::new(),
             deletes_loader: Mutex::new(None),
             deletes_loads: std::sync::atomic::AtomicU64::new(0),
+            vector_tree: kosha_segment::vector_tree::vector_tree_enabled(),
+            vector_trees: Default::default(),
         };
 
         // Recover un-flushed documents from WAL on startup.
@@ -894,6 +901,15 @@ impl Indexer {
     /// Enable or disable the WAL.
     pub fn with_wal(mut self, enabled: bool) -> Self {
         self.wal_enabled = enabled;
+        self
+    }
+
+    /// Flushes assign vectors to the namespace vector tree's leaves and
+    /// compactions merge postings by leaf (bootstrapping the tree in the
+    /// first compaction that holds most of the namespace), whatever
+    /// `KOSHA_VECTOR_TREE` says.
+    pub fn with_vector_tree(mut self, on: bool) -> Self {
+        self.vector_tree = on;
         self
     }
 
@@ -2856,6 +2872,7 @@ impl Indexer {
         // <= its capacity by construction, so this is the structural
         // backstop, not the primary bound.
         let ns_dir = self.data_dir.join(&namespace.0);
+        let trees = self.vector_tree_plans(namespace, handle);
         let results: Vec<FlushChunkOutcome> = if chunks.len() == 1 {
             let (docs, seg_id, bm25_params) = chunks.into_iter().next().unwrap();
             vec![Self::write_flush_chunk(
@@ -2865,6 +2882,7 @@ impl Indexer {
                 seg_id,
                 bm25_params,
                 &analysis,
+                &trees,
             )]
         } else {
             std::thread::scope(|scope| {
@@ -2873,6 +2891,7 @@ impl Indexer {
                     .map(|(docs, seg_id, bm25_params)| {
                         let ns_dir = &ns_dir;
                         let analysis = &analysis;
+                        let trees = &trees;
                         scope.spawn(move || {
                             Self::write_flush_chunk(
                                 ns_dir,
@@ -2881,6 +2900,7 @@ impl Indexer {
                                 seg_id,
                                 bm25_params,
                                 analysis,
+                                trees,
                             )
                         })
                     })
@@ -3001,15 +3021,106 @@ impl Indexer {
         seg_id: SegmentId,
         bm25_params: Bm25Params,
         analysis: &kosha_core::AnalysisConfig,
+        trees: &[(String, Arc<kosha_segment::vector_tree::VectorTree>)],
     ) -> FlushChunkOutcome {
         let _permit = handle.writer_slots.acquire();
         let seg_dir = ns_dir.join(seg_id.0.as_str());
         let mut writer = SegmentWriter::new(seg_id.clone(), seg_dir).with_analysis(analysis);
+        for (field, tree) in trees {
+            writer = writer.with_vector_tree(
+                field,
+                kosha_segment::VectorTreePlan {
+                    tree: Some(Arc::clone(tree)),
+                    rebalance: false,
+                },
+            );
+        }
         for doc in docs.iter() {
             writer.add_document(doc.id.clone(), doc.fields.clone());
         }
         let result = writer.finalize(bm25_params);
         (seg_id, docs, result)
+    }
+
+    /// `(field, current namespace tree)` for every vector field that has
+    /// one, with `KOSHA_VECTOR_TREE` on; empty otherwise. Reads a manifest
+    /// snapshot so trees are decoded with the namespace state unlocked.
+    fn vector_tree_plans(
+        &self,
+        namespace: &NamespaceId,
+        handle: &NamespaceHandle,
+    ) -> Vec<(String, Arc<kosha_segment::vector_tree::VectorTree>)> {
+        if !self.vector_tree {
+            return Vec::new();
+        }
+        let manifest = handle.state.lock().unwrap().manifest.clone();
+        self.vector_trees_of(namespace, &manifest)
+    }
+
+    fn vector_trees_of(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+    ) -> Vec<(String, Arc<kosha_segment::vector_tree::VectorTree>)> {
+        kosha_segment::vector_tree::tree_fields(manifest, &self.data_dir, namespace)
+            .into_iter()
+            .filter_map(|field| {
+                let tree =
+                    self.vector_trees
+                        .current(manifest, &self.data_dir, namespace, &field)?;
+                Some((field, tree))
+            })
+            .collect()
+    }
+
+    /// A compaction merges every field that has a tree by leaf. Only an
+    /// output holding at least half the namespace's documents lets LIRE
+    /// split and merge leaves, or bootstraps a tree for a field without
+    /// one: a partial merge sees too little of each leaf.
+    fn compaction_tree_plans(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        plan: &MergePlan,
+    ) -> Vec<(String, kosha_segment::VectorTreePlan)> {
+        let total: u64 = manifest
+            .segments
+            .iter()
+            .map(|e| u64::from(e.doc_count))
+            .sum();
+        let merged: u64 = plan.inputs.iter().map(|e| u64::from(e.doc_count)).sum();
+        let major = total > 0 && merged * 2 >= total;
+        let mut plans: Vec<(String, kosha_segment::VectorTreePlan)> = self
+            .vector_trees_of(namespace, manifest)
+            .into_iter()
+            .map(|(field, tree)| {
+                let plan = kosha_segment::VectorTreePlan {
+                    tree: Some(tree),
+                    rebalance: major,
+                };
+                (field, plan)
+            })
+            .collect();
+        if major {
+            for entry in &plan.inputs {
+                let dir = manifest.segment_dir(&self.data_dir, namespace, &entry.segment_id);
+                let Some(footer) = manifest.footer_or_read(&entry.segment_id, || {
+                    kosha_segment::SegmentReader::read_footer(&dir).ok()
+                }) else {
+                    continue;
+                };
+                for meta in footer.vector_fields.iter().flatten() {
+                    if meta.offsets && !plans.iter().any(|(f, _)| *f == meta.name) {
+                        let bootstrap = kosha_segment::VectorTreePlan {
+                            tree: None,
+                            rebalance: false,
+                        };
+                        plans.push((meta.name.clone(), bootstrap));
+                    }
+                }
+            }
+        }
+        plans
     }
 
     /// Take whatever's currently buffered for flushing and split it into up
@@ -3252,7 +3363,7 @@ impl Indexer {
         let handle = self.ns_handle(namespace);
         let _compact_guard = handle.compact.lock().unwrap();
 
-        let (plan, tombstones, bm25_params, segments_before, analysis, input_dirs) = {
+        let (plan, tombstones, bm25_params, segments_before, analysis, input_dirs, tree_manifest) = {
             let mut state = handle.state.lock().unwrap();
             if !state.known {
                 return Ok(CompactResult::unchanged(0));
@@ -3310,6 +3421,8 @@ impl Indexer {
                 segments_before,
                 analysis,
                 input_dirs,
+                // Trees are decoded after the lock is released.
+                self.vector_tree.then(|| state.manifest.clone()),
             )
         };
 
@@ -3347,6 +3460,18 @@ impl Indexer {
             .with_analysis(&analysis)
             .inherit_doc_store_compression(any_input_compressed)
             .with_vector_radius_reference(true);
+        let tree_plans = tree_manifest
+            .as_ref()
+            .map(|m| self.compaction_tree_plans(namespace, m, &plan))
+            .unwrap_or_default();
+        let tree_versions: Vec<(String, Option<u64>)> = tree_plans
+            .iter()
+            .map(|(field, p)| (field.clone(), p.tree.as_ref().map(|t| t.version())))
+            .collect();
+        for (field, tree_plan) in tree_plans {
+            writer = writer.with_vector_tree(&field, tree_plan);
+        }
+        let trees_written = writer.vector_trees_written();
         let mut any_docs = false;
         let old_segment_ids = plan.input_ids();
         let seed_vectors = vector_index
@@ -3530,6 +3655,25 @@ impl Indexer {
                     );
                 }
             }
+            for (field, tree) in trees_written.lock().unwrap().iter() {
+                let build = vector_builds
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|b| &b.field == field)
+                    .cloned();
+                eprintln!(
+                    "INFO: vector tree: ns={} segment={} field={field} version={} leaves={} \
+                     levels={} splits={} merges={}",
+                    namespace.0,
+                    seg_id.0,
+                    tree.version(),
+                    tree.leaf_count(),
+                    tree.levels(),
+                    build.as_ref().map_or(0, |b| b.postings_split),
+                    build.as_ref().map_or(0, |b| b.postings_merged),
+                );
+            }
             Some(footer)
         } else {
             drop(writer);
@@ -3546,7 +3690,26 @@ impl Indexer {
             let still_present = old_segment_ids
                 .iter()
                 .all(|id| state.manifest.segments.iter().any(|e| e.segment_id == *id));
-            if !still_present {
+            // A tree version this output was keyed by must still be current:
+            // its leaf ids mean nothing under another tree.
+            let tree_moved = tree_versions.iter().any(|(field, started)| {
+                let now = kosha_segment::vector_tree::current_tree_holder(
+                    &state.manifest,
+                    &self.data_dir,
+                    namespace,
+                    field,
+                )
+                .map(|h| h.2);
+                *started != now
+            });
+            if tree_moved {
+                eprintln!(
+                    "WARN: vector tree: ns={} compaction output {} dropped: the namespace tree \
+                     changed while it was written",
+                    namespace.0, seg_id.0
+                );
+            }
+            if !still_present || tree_moved {
                 // A concurrent manifest change removed an input — drop the orphan
                 // merge output rather than publishing a conflicting manifest.
                 if footer.is_some() {
@@ -5717,9 +5880,18 @@ fn seed_merged_vector_index(
         return;
     };
     for meta in fields {
-        if !meta.offsets || (meta.count as usize) < kosha_segment::LIRE_ADOPT_MIN_VECTORS {
+        // A tree-aligned input is seeded whatever its size: its postings
+        // carry the leaf each vector was assigned to.
+        let small = (meta.count as usize) < kosha_segment::LIRE_ADOPT_MIN_VECTORS;
+        if !meta.offsets || (small && meta.tree_version.is_none()) {
             continue;
         }
+        let leaves = kosha_segment::SegmentReader::vector_posting_leaves(
+            reader.segment_dir(),
+            reader.footer(),
+            &meta.name,
+        )
+        .map(|(_, leaves)| leaves);
         let layout = match reader.vector_posting_layout(&meta.name) {
             Ok(Some(layout)) => layout,
             Ok(None) => continue,
@@ -5733,7 +5905,8 @@ fn seed_merged_vector_index(
                 continue;
             }
         };
-        let seeds = layout.postings.into_iter().map(|p| {
+        let leaves = leaves.filter(|l| l.len() == layout.postings.len());
+        let seeds = layout.postings.into_iter().enumerate().map(|(i, p)| {
             let before = p.doc_seqs.len();
             let doc_seqs: Vec<u32> = p
                 .doc_seqs
@@ -5745,7 +5918,7 @@ fn seed_merged_vector_index(
                 centroid: p.centroid,
                 dropped: before - doc_seqs.len(),
                 doc_seqs,
-                leaf: None,
+                leaf: leaves.as_ref().map(|l| l[i]),
             }
         });
         writer.seed_vector_postings_with_reference(&meta.name, seeds, meta.radius_reference);
