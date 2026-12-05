@@ -3789,6 +3789,15 @@ pub struct VectorFieldMeta {
     /// every footer written before #464 omit it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub radius_reference: Option<VectorRadiusReference>,
+    /// The namespace vector tree version this column's postings are keyed
+    /// by: a `vector.leaves` sidecar holds one leaf id per posting. Only
+    /// written with `KOSHA_VECTOR_TREE`; every other footer omits it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_version: Option<u64>,
+    /// The segment also stores that tree version (`vector.tree`). Only a
+    /// compaction writes new tree versions, into its output segment.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub tree_object: bool,
 }
 
 /// Median and p90 posting radius (cosine distance) of a vector index
@@ -3856,6 +3865,25 @@ impl VectorFieldMeta {
     /// File holding this field's posting centroids/ranges sidecar.
     pub fn offsets_file(&self) -> String {
         vector_offsets_file(self.slot)
+    }
+    /// The column's per-posting leaf ids, when it is tree-aligned.
+    pub fn leaves_file(&self) -> Option<String> {
+        self.tree_version
+            .map(|_| vector_sidecar_file(self.slot, "leaves"))
+    }
+    /// The namespace vector tree the segment carries, if any.
+    pub fn tree_file(&self) -> Option<String> {
+        self.tree_object
+            .then(|| vector_sidecar_file(self.slot, "tree"))
+    }
+}
+
+/// `vector.<ext>` for slot 0, `vector.<slot>.<ext>` otherwise.
+pub fn vector_sidecar_file(slot: u32, ext: &str) -> String {
+    if slot == 0 {
+        format!("vector.{ext}")
+    } else {
+        format!("vector.{slot}.{ext}")
     }
 }
 

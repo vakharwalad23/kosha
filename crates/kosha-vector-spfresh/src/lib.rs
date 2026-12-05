@@ -18,6 +18,7 @@ mod build;
 mod centroid_index;
 mod centroid_probe;
 mod error;
+pub mod hierarchy;
 mod kmeans;
 pub mod namespace_centroids;
 mod ops;
@@ -52,7 +53,7 @@ pub use rabitq::{
 };
 pub use rng::DeterministicRng;
 
-use posting::{Posting, PostingId};
+use posting::{Posting, PostingEvent, PostingId};
 
 /// Tuning knobs for a [`ClusterIndex`]. See each field's doc comment for the
 /// paper concept it maps to.
@@ -266,6 +267,8 @@ pub struct ClusterIndex {
     /// at once (just after `absorb_postings`), cascades would otherwise
     /// chain from one oversized neighbour to the next.
     pub(crate) defer_cascade_splits: bool,
+    /// Posting-set changes, recorded only when `Some` (see [`PostingEvent`]).
+    pub(crate) events: Option<Vec<PostingEvent>>,
     #[cfg(test)]
     deferred_reassign: Option<lazy_npa::DeferredReassign>,
 }
@@ -524,6 +527,7 @@ impl ClusterIndex {
                     .as_ref()
                     .is_some_and(|p| p.live_count() == 0)
             {
+                self.record(PostingEvent::Freed(pid));
                 self.free_slot(pid);
             }
         }
@@ -632,6 +636,7 @@ impl ClusterIndex {
             owner_map: HashMap::new(),
             rng,
             defer_cascade_splits: false,
+            events: None,
             #[cfg(test)]
             deferred_reassign: None,
         }
@@ -651,6 +656,12 @@ impl ClusterIndex {
         } else {
             self.postings.push(Some(posting));
             self.postings.len() - 1
+        }
+    }
+
+    pub(crate) fn record(&mut self, event: PostingEvent) {
+        if let Some(events) = self.events.as_mut() {
+            events.push(event);
         }
     }
 

@@ -1071,6 +1071,14 @@ fn knn_files_complete(
             .offsets_file
             .as_ref()
             .is_some_and(|f| file_present_nonempty(&seg_path.join(f)));
+        let tree_files_local = !kosha_segment::vector_tree::knn_tree_routing_enabled()
+            || [&column.leaves_file, &column.tree_file]
+                .into_iter()
+                .flatten()
+                .all(|f| file_present_nonempty(&seg_path.join(f)));
+        if !tree_files_local {
+            return false;
+        }
         if vectors_ranged && offsets_local {
             continue;
         }
@@ -7443,6 +7451,11 @@ impl AppState {
                             }
                             if !vectors_ranged || column.offsets_file.is_none() {
                                 files.push(&column.idx_file);
+                            }
+                            if kosha_segment::vector_tree::knn_tree_routing_enabled() {
+                                // The tree route reads leaf ids and the tree itself.
+                                files.extend(column.leaves_file.as_deref());
+                                files.extend(column.tree_file.as_deref());
                             }
                             for file in files {
                                 if !file_present_nonempty(&seg_path.join(file)) {
@@ -16852,6 +16865,12 @@ fn log_search_timing(
         knn_rescore.push_str(&format!(
             " segments_pruned_by_range={}",
             phases.segments_pruned_by_range
+        ));
+    }
+    if let Some(version) = phases.knn_tree_version {
+        knn_rescore.push_str(&format!(
+            " knn_tree_version={version} knn_tree_leaves={} knn_tree_fragments={}",
+            phases.knn_tree_leaves, phases.knn_tree_fragments
         ));
     }
     println!(

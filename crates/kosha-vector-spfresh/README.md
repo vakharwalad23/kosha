@@ -231,14 +231,109 @@ ANN structure when a segment is opened.
 
 ### Not wired yet
 
-- Shared posting objects or a cluster-aligned segment layout. Namespace
-  routing points to immutable postings already stored in each segment.
+- Shared posting objects. A leaf-aligned segment layout exists behind
+  `KOSHA_VECTOR_TREE` (see "Namespace vector tree" below); the default
+  layout still clusters every segment on its own.
 - LIRE on flush: a flush has no seed (every vector is new), so it still
   clusters from scratch; the post-build refinement above is what gives its
   postings LIRE-like radii.
 - `insert` / `delete` on a live index. Segments are immutable; deletes are
   document tombstones filtered at query time, and LIRE runs only inside
   compaction.
+
+## Namespace vector tree (experimental)
+
+Every segment clusters its own vectors, so with S segments a query's
+neighbours sit in S overlapping postings and the global budget is spread
+over S times as many, looser, centroids. `hierarchy.rs` gives a namespace
+one partition that every segment shares:
+
+- [`hierarchy::VectorTree`]: leaf centroids with stable `u32` leaf ids,
+  balanced-clustered upper levels (`fanout`, default 64) routed by a beam
+  (`beam_factor` 2, `min_beam` 32), and a forward table from retired leaf
+  ids to the leaves that took their vectors. It holds no member vectors.
+- [`hierarchy::NamespaceIndex`]: LIRE over every live vector with the tree
+  kept in step (the in-memory model of one index updated in place).
+  `ClusterIndex` logs its Split/Merge events (`PostingEvent`), and each
+  becomes a leaf-id change: new ids for both halves of a split, a forward
+  entry for the retired one, a version bump, and a recompute of only the
+  upper nodes above changed leaves (a node splits past `2 * fanout`
+  children; a level is added when the top grows past it).
+- [`hierarchy::compact_aligned`]: compaction for leaf-aligned segments.
+  Postings are regrouped under current leaves (an older leaf's members go
+  to the nearest successor) and merged by leaf; with `rebalance`, LIRE
+  splits and merges leaves by the output's sizes.
+
+In kosha (`KOSHA_VECTOR_TREE`, `KOSHA_KNN_TREE_ROUTING`, both off): the
+first compaction holding at least half the namespace builds tree version 1
+from its postings and stores it in its output segment (`vector.tree`);
+flushes assign each vector to the leaf the tree routes it to instead of
+clustering (an assignment beam of `ASSIGN_BEAM` = 4 upper nodes, and leaves
+with fewer than `MIN_SHARED_POSTING` = 4 members share a posting with the
+nearest one under the same level-0 node); compactions merge by leaf and
+write postings in tree order so the ones a query beam picks together
+coalesce into one ranged read; every aligned column has a `vector.leaves`
+sidecar (the leaves of each posting). The tree object leaves out the
+centroids of leaves its segment stores as one-leaf postings and reads them
+from `vector.offsets` instead. A kNN routes the tree
+once and each segment probes the postings of the chosen leaves. The
+current tree is the newest one a listed segment carries, so manifest CAS
+orders tree versions; a segment written under an older version is read
+through the forward table. Codecs and the version-skew rules are in
+`kosha-segment/src/vector_tree.rs`.
+
+Measured on 200k `dbpedia-entities-openai-1M` vectors (ada-002, 1536-d,
+1,000 held-out queries, exact ground truth), arm64 container pinned to 4
+vCPU / 6 GiB, single-threaded queries, in memory
+(`tests/hierarchy_bench.rs`, data from `scripts/bench/prep_dbpedia.py`):
+
+| | recall@10 at the 5% budget | vectors for recall 0.95 | p50 at 0.95 |
+|---|---:|---:|---:|
+| 1 index | 0.974 | 6,064 | 4.25 ms |
+| 16 segments, per-segment clustering | 0.947 | 14,494 | 10.27 ms |
+| 64 segments, per-segment clustering | 0.895 | 20,989 | 14.79 ms |
+| 64 segments, leaf-aligned | 0.974 | 6,066 (2,634 postings) | 4.65 ms |
+
+Churn (150k live, then 10 flushes of 5k inserts + 5k deletes): kosha's
+shape (one big segment plus ten flush segments) scans 8,098 vectors for
+recall 0.95 and reaches 0.958 at the 5% budget; leaf-aligned flushes with
+no compaction scan 4,473 and reach 0.971, the same as a rebuild from
+scratch (4,539, 0.971). With drifting inserts the aligned and LIRE-kept
+leaves stay within 0.5 points of a rebuild at the 5% budget (0.971 vs
+0.976) but need about 34% more vectors for 0.98.
+
+Write side, same run: assigning a 5k flush to leaves takes 0.19 s against
+0.45 s to cluster it (the query beam, 32, took 1.2 s; beam 4 puts 96% of
+vectors on their exact nearest leaf with no measurable recall change).
+Merging the ten flush segments by leaf takes 57 ms against 2,971 ms for
+today's merge of them (adopt, absorb, LIRE), and the two merged layouts
+cost about the same to query: 4,796 vs 4,626 vectors, 66 vs 50 coalesced
+reads and 2.86 vs 2.62 ms at recall 0.95 (0.972 vs 0.969 at the 5%
+budget). A full compaction of all eleven takes 1.2 s aligned against
+2.4 s, after which recall is 0.972 vs 0.971.
+
+Postings per 5k flush and query cost at recall 0.95 before any merge, by
+`min_posting`: 1: 1,128 postings, 4,498 vectors, 228 reads; 4: 570, 5,249,
+204; 16: 161, 8,299, 149 (today: ~70 postings per flush, 8,098 vectors, 84
+reads).
+
+Routing 120k leaves (about 10M vectors) to a 6,000-leaf budget: a flat
+scan takes 20.7 ms; the orthant directory (`namespace_centroids`) cannot
+bound anything at 1536-d and takes 82.7 ms; the tree (fanout 64, beam 2,
+`min_beam` 32) finds 98.5% of the 10 nearest leaves scoring 13.1k
+centroids in 11.8 ms. `min_beam` 4 finds only 85-92%.
+
+RaBitQ codes on the tree's leaves with error-bound rescoring returned the
+same recall as f32 at every budget, 2.2x faster at 0.90, 2.8x at 0.95 and
+3.1x at 0.98, reading 12-20x fewer bytes (NEON LUT kernel).
+
+Costs and limits: until flush segments are merged, a query reads more,
+smaller postings than today (204 vs 84 reads at recall 0.95 above), so
+merge aligned flush segments early; it is cheap. Against MinIO (20k
+vectors, empty cache per query) a cold routed kNN takes 3 object-store
+round trips like today: 29.1 vs 21.2 ms and 4.3 vs 2.0 MB with eight
+unmerged flush segments, 12.3 vs 13.1 ms and 2.0 vs 1.9 MB once they are
+merged. Recall over 200 queries there: 0.9215 vs 0.9240.
 
 ## Concept to code
 
@@ -334,6 +429,17 @@ offline segment build log, per vector field; it is not stored on disk.
   not the #384 MS MARCO baseline; it doesn't measure serving latency or I/O.
 - `tests/churn_ablation.rs`: the paper's Figure 10 ablation on one
   insert/delete/drift sequence.
+- `tests/hierarchy.rs`: namespace tree routing (a full beam equals the flat
+  scan), stable leaf ids and forward entries across LIRE batches, segment
+  remaps, and leaf-aligned compaction.
+- `tests/hierarchy_bench.rs` (ignored): `fragmentation`, `churn_stationary`,
+  `churn_drift`, `routing`, `rabitq`, `filtering`, `cold_path_model` on a
+  `scripts/bench/prep_dbpedia.py` directory (`KOSHA_BENCH_DBPEDIA`), CSV and
+  a cheapest-config-per-recall-target summary in `KOSHA_BENCH_OUT`:
+  `KOSHA_BENCH_DBPEDIA=/data/dbpedia-200k cargo test --release -p
+  kosha-vector-spfresh --test hierarchy_bench -- --ignored --nocapture
+  --test-threads 1`. Builds are cached in `KOSHA_BENCH_OUT`; run one at a
+  time, a 200k run peaks at about 5 GB.
 - `tests/invariants.rs`, `tests/recall.rs`: structural invariants and recall
   floors.
 - `benches/build_query_cost.rs`: build, incremental update and query cost,

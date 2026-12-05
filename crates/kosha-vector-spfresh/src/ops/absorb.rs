@@ -26,7 +26,7 @@ use std::collections::BTreeSet;
 use crate::centroid_index::CentroidIndex;
 use crate::error::VectorIndexError;
 use crate::point::{cosine_distance, mean_vector};
-use crate::posting::{Posting, PostingEntry, PostingId};
+use crate::posting::{Posting, PostingEntry, PostingEvent, PostingId};
 use crate::{ClusterIndex, PostingSnapshot};
 
 pub(crate) fn absorb(
@@ -79,6 +79,7 @@ pub(crate) fn absorb(
                 centroid: p.centroid,
                 entries: Vec::new(),
             });
+            index.record(PostingEvent::Created(pid));
             for (id, vector) in p.entries {
                 push(index, pid, id, vector);
                 absorbed += 1;

@@ -5,7 +5,7 @@
 use crate::centroid_probe::nearest_active_posting;
 use crate::ops::reassign::run_reassign;
 use crate::point::mean_vector;
-use crate::posting::PostingId;
+use crate::posting::{PostingEvent, PostingId};
 use crate::ClusterIndex;
 
 pub(crate) fn merge_posting(index: &mut ClusterIndex, posting_id: PostingId) {
@@ -45,6 +45,10 @@ pub(crate) fn merge_posting(index: &mut ClusterIndex, posting_id: PostingId) {
     );
     index.postings[target_id].as_mut().unwrap().centroid = mean;
 
+    index.record(PostingEvent::Merged {
+        from: posting_id,
+        into: target_id,
+    });
     index.free_slot(posting_id);
 
     // A merge is always a fresh top-level trigger (like an insert

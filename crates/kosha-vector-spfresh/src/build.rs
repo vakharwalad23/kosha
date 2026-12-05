@@ -95,6 +95,7 @@ pub(crate) fn build(
         owner_map,
         rng,
         defer_cascade_splits: false,
+        events: None,
         #[cfg(test)]
         deferred_reassign: None,
     };

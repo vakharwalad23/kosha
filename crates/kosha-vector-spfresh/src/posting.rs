@@ -49,3 +49,18 @@ impl Posting {
         self.entries.retain(|e| !e.deleted);
     }
 }
+
+/// A change to the posting set, logged only while
+/// `ClusterIndex::events` is `Some` so the namespace tree (`hierarchy.rs`)
+/// can keep its leaf ids stable across LIRE's slot reuse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PostingEvent {
+    /// `kept` now holds one half of its old members, `sibling` the other.
+    Split { kept: PostingId, sibling: PostingId },
+    /// `from` was folded into `into` and its slot freed.
+    Merged { from: PostingId, into: PostingId },
+    /// A posting started from nothing (first insert or absorb).
+    Created(PostingId),
+    /// An empty posting was dropped.
+    Freed(PostingId),
+}
