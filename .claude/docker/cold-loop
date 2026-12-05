@@ -1,0 +1,19 @@
+#!/bin/sh
+# Cold + warm kNN per query on a freshly recreated server; appends the
+# server's search timing lines to <out>/timing.log tagged with <tag>.
+# Usage: .claude/docker/cold-loop <out-dir> <tag> <namespace>...
+cd "$(dirname "$0")/../.." || exit 1
+out=$1; tag=$2; shift 2
+mkdir -p "$out"
+for ns in "$@"; do
+  for q in 0 1 2 3 4; do
+    KOSHA_VECTOR_TREE=1 KOSHA_KNN_TREE_ROUTING=1 .claude/docker/up-server
+    for phase in cold warm; do
+      .claude/docker/dc run --rm dev python3 scripts/bench/tree_cold_path.py query \
+        --host http://server:8080 --data /data/dbpedia-200k --namespace "$ns" \
+        --queries 1 --query-offset "$q" > "$out/q-$tag-$ns-$q-$phase.json" 2>/dev/null
+    done
+    docker logs kosha-server-1 2>&1 | grep "search timing:" |
+      awk -v p="$tag ns=$ns q=$q" '{print p" "(NR==1?"cold":"warm")" "$0}' >> "$out/timing.log"
+  done
+done

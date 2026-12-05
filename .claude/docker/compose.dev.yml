@@ -1,0 +1,94 @@
+# Layered on the repo docker-compose.yml:
+# Relative paths resolve against the project dir (repo root), not this file.
+#   docker compose -f docker-compose.yml -f .claude/docker/compose.dev.yml run --rm dev <cmd>
+services:
+  dev:
+    build:
+      context: .claude/docker
+      dockerfile: Dockerfile.dev
+      args:
+        UID: "501"
+        GID: "20"
+    image: kosha-dev:local
+    user: "501:20"
+    working_dir: /work
+    environment:
+      CARGO_HOME: /cargo
+      CARGO_TARGET_DIR: /target
+      CARGO_INCREMENTAL: "0"
+      RUSTUP_TOOLCHAIN: "1.100.1"
+      KOSHA_S3_ENDPOINT: http://minio:9000
+      KOSHA_S3_BUCKET: dsearch-dev
+      KOSHA_S3_ACCESS_KEY: kosha
+      KOSHA_S3_SECRET_KEY: kosha-dev-secret
+      AWS_ACCESS_KEY_ID: kosha
+      AWS_SECRET_ACCESS_KEY: kosha-dev-secret
+      AWS_DEFAULT_REGION: us-east-1
+    volumes:
+      - .:/work
+      - ${KOSHA_BENCH_DATA:-~/kosha-bench/data}:/data:ro
+      - ${KOSHA_BENCH_RESULTS:-~/kosha-bench/results}:/results
+      - cargo-home:/cargo
+      - cargo-target:/target
+    cpuset: "4-6"
+    profiles: ["dev"]
+  # Benchmarks: pinned to 4 vCPUs so runs are comparable while dev compiles.
+  bench:
+    extends: dev
+    cpuset: "0-3"
+    mem_limit: 7g
+    profiles: ["dev"]
+  bench2:
+    extends: dev
+    cpuset: "7-10"
+    mem_limit: 6g
+    profiles: ["dev"]
+  prep:
+    image: kosha-dev:local
+    user: "501:20"
+    working_dir: /work
+    cpuset: "4-6"
+    mem_limit: 3g
+    volumes:
+      - .:/work:ro
+      - ${KOSHA_BENCH_DATA:-~/kosha-bench/data}:/data
+    profiles: ["dev"]
+  # The branch's kosha-server binary (built in `dev` with `--features migrate`)
+  # against the repo stack's minio and postgres. Recreate for a cold cache.
+  server:
+    image: kosha-dev:local
+    user: "501:20"
+    cpuset: "0-3"
+    mem_limit: 3g
+    command: /target/release/kosha-server
+    depends_on:
+      createbuckets:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    environment:
+      KOSHA_API_KEY: sk-kosha-dev
+      KOSHA_ADMIN_API_KEY: sk-kosha-admin-dev
+      KOSHA_ROLE: standalone
+      KOSHA_HTTP_PORT: "8080"
+      KOSHA_DATA_DIR: /tmp/kosha-data
+      KOSHA_S3_BUCKET: dsearch-dev
+      KOSHA_S3_PREFIX: kosha/
+      KOSHA_S3_ENDPOINT: http://minio:9000
+      KOSHA_S3_FORCE_PATH_STYLE: "true"
+      KOSHA_S3_ACCESS_KEY: kosha
+      KOSHA_S3_SECRET_KEY: kosha-dev-secret
+      AWS_DEFAULT_REGION: us-east-1
+      DATABASE_URL: postgres://kosha:kosha-dev@postgres:5432/kosha
+      KOSHA_VECTOR_TREE: ${KOSHA_VECTOR_TREE:-0}
+      KOSHA_KNN_TREE_ROUTING: ${KOSHA_KNN_TREE_ROUTING:-0}
+      KOSHA_SLOW_SEARCH_LOG_MS: "0"
+      KOSHA_COMPACTION_INTERVAL_MS: "0"
+      KOSHA_WARMUP_USAGE: "off"
+    volumes:
+      - cargo-target:/target:ro
+    profiles: ["dev"]
+
+volumes:
+  cargo-home:
+  cargo-target:

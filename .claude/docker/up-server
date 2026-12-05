@@ -1,0 +1,6 @@
+#!/bin/sh
+# Recreate the local server (empty cache) and wait until it listens.
+# Usage: KOSHA_VECTOR_TREE=0|1 KOSHA_KNN_TREE_ROUTING=0|1 .claude/docker/up-server
+cd "$(dirname "$0")/../.." || exit 1
+.claude/docker/dc up -d --force-recreate --no-deps server >/dev/null 2>&1
+until docker logs kosha-server-1 2>&1 | grep -q "listening on"; do sleep 1; done
