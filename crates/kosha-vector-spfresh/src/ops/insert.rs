@@ -4,7 +4,7 @@
 use crate::centroid_probe::probe;
 use crate::error::VectorIndexError;
 use crate::ops::split::split_posting;
-use crate::posting::{Posting, PostingEntry};
+use crate::posting::{Posting, PostingEntry, PostingEvent};
 use crate::ClusterIndex;
 
 pub(crate) fn insert(
@@ -25,10 +25,12 @@ pub(crate) fn insert(
     let target = if index.active_posting_count() == 0 {
         // First vector in an empty index: seed a posting with it as its own
         // centroid.
-        index.alloc_slot(Posting {
+        let pid = index.alloc_slot(Posting {
             centroid: vector.clone(),
             entries: Vec::new(),
-        })
+        });
+        index.record(PostingEvent::Created(pid));
+        pid
     } else {
         probe(&index.postings, &vector, 1)[0]
     };

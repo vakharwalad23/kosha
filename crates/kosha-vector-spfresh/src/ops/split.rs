@@ -5,7 +5,7 @@
 
 use crate::kmeans::balanced_bisect;
 use crate::ops::reassign::run_reassign;
-use crate::posting::{Posting, PostingEntry, PostingId};
+use crate::posting::{Posting, PostingEntry, PostingEvent, PostingId};
 use crate::ClusterIndex;
 
 /// Guards against a genuine implementation bug turning a bounded cascade
@@ -101,6 +101,10 @@ pub(crate) fn split_posting_sibling(
     for id in &result.left_ids {
         index.owner_map.insert(*id, posting_id);
     }
+    index.record(PostingEvent::Split {
+        kept: posting_id,
+        sibling: right_id,
+    });
 
     run_reassign(index, &[old_centroid], &[posting_id, right_id], depth);
     Some(right_id)
