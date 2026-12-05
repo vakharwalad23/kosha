@@ -110,6 +110,7 @@ fn seeds_from(dir: &Path, map: impl Fn(u32) -> Option<u32>) -> Vec<VectorSeedPos
                 centroid: p.centroid,
                 dropped: before - doc_seqs.len(),
                 doc_seqs,
+                leaf: None,
             }
         })
         .collect()

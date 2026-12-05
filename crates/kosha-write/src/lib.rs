@@ -5745,6 +5745,7 @@ fn seed_merged_vector_index(
                 centroid: p.centroid,
                 dropped: before - doc_seqs.len(),
                 doc_seqs,
+                leaf: None,
             }
         });
         writer.seed_vector_postings_with_reference(&meta.name, seeds, meta.radius_reference);

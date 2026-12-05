@@ -8,6 +8,7 @@ pub mod reorder;
 pub mod span_cache;
 mod span_filter;
 mod token_filter;
+pub mod vector_tree;
 pub use token_filter::MAX_PREFIX_EXPANSIONS;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -16,6 +17,8 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+
+use kosha_vector_spfresh::hierarchy::{compact_aligned, TreeConfig, VectorTree};
 
 use instant_distance::{Builder, HnswMap, Point, Search};
 use kosha_core::{
@@ -165,6 +168,11 @@ pub struct SegmentWriter {
     /// diagnostics. See [`VectorIndexBuild`].
     vector_index_builds: Arc<Mutex<Vec<VectorIndexBuild>>>,
     profile_vector_compaction: bool,
+    /// Namespace vector tree per field (`KOSHA_VECTOR_TREE`, off by
+    /// default). See [`VectorTreePlan`].
+    vector_tree_plans: HashMap<String, VectorTreePlan>,
+    /// The tree each tree-aligned column was keyed by, for the caller.
+    vector_trees_written: Arc<Mutex<HashMap<String, Arc<VectorTree>>>>,
     /// Chain for `Text` fields without their own (#220).
     default_analyzer: Analyzer,
     /// Per-field chains that differ from `default_analyzer`.
@@ -302,6 +310,8 @@ impl SegmentWriter {
             record_radius_reference: false,
             vector_index_builds: Arc::new(Mutex::new(Vec::new())),
             profile_vector_compaction: false,
+            vector_tree_plans: HashMap::new(),
+            vector_trees_written: Arc::new(Mutex::new(HashMap::new())),
             default_analyzer: Analyzer::new(&AnalyzerSpec::legacy()),
             field_analyzers: HashMap::new(),
             analyzed_fields: BTreeMap::new(),
@@ -564,6 +574,19 @@ impl SegmentWriter {
         Arc::clone(&self.vector_index_builds)
     }
 
+    /// Key `field`'s postings by the namespace vector tree instead of
+    /// clustering them (see [`VectorTreePlan`]).
+    pub fn with_vector_tree(mut self, field: &str, plan: VectorTreePlan) -> Self {
+        self.vector_tree_plans.insert(field.to_string(), plan);
+        self
+    }
+
+    /// After `finalize`: the tree each tree-aligned column was keyed by,
+    /// by field. A compaction publishes these.
+    pub fn vector_trees_written(&self) -> Arc<Mutex<HashMap<String, Arc<VectorTree>>>> {
+        Arc::clone(&self.vector_trees_written)
+    }
+
     /// Measure how much of the output has the same membership as an input
     /// posting. This is opt-in to keep comparison work off the write path.
     pub fn with_vector_compaction_profile(mut self) -> Self {
@@ -675,6 +698,7 @@ impl SegmentWriter {
                 centroid: posting.centroid,
                 doc_seqs: (first..first + members.len() as u32).collect(),
                 dropped: 0,
+                leaf: None,
             });
         }
         order.extend(rest);
@@ -1600,6 +1624,8 @@ impl SegmentWriter {
                 embedding_model: self.embedding_models.get(&column.name).cloned(),
                 knn_segment_centroid: None,
                 radius_reference: None,
+                tree_version: None,
+                tree_object: false,
             };
             self.backend.write(&meta.idx_file(), &buf)?;
             metas.push(meta);
@@ -1646,9 +1672,11 @@ impl SegmentWriter {
                 requested
             };
             let seeds = self.vector_seeds.get(&column.name);
-            let (idx_bytes, offsets_bytes, build) = Self::encode_vector_column(
+            let plan = self.vector_tree_plans.get(&column.name);
+            let (idx_bytes, offsets_bytes, build, aligned) = Self::encode_vector_column(
                 &column.vectors,
                 seeds,
+                plan,
                 quantization,
                 write_version,
                 self.vector_rebuild_trigger,
@@ -1671,6 +1699,11 @@ impl SegmentWriter {
                 radius_reference: (self.record_radius_reference || seeds.is_some())
                     .then_some(build.radius_reference)
                     .flatten(),
+                tree_version: aligned.as_ref().map(|(tree, _)| tree.version()),
+                // New tree versions come only from compaction (or the
+                // bootstrap), so only those outputs carry the object.
+                tree_object: aligned.is_some()
+                    && plan.is_some_and(|p| p.tree.is_none() || seeds.is_some()),
             };
             self.vector_index_builds
                 .lock()
@@ -1681,6 +1714,19 @@ impl SegmentWriter {
                 });
             self.backend.write(&meta.idx_file(), &idx_bytes)?;
             self.backend.write(&meta.offsets_file(), &offsets_bytes)?;
+            if let Some((tree, leaves)) = &aligned {
+                let leaves_bytes = vector_tree::encode_vector_leaves(tree.version(), leaves);
+                self.backend
+                    .write(&meta.leaves_file().unwrap(), &leaves_bytes)?;
+                if let Some(file) = meta.tree_file() {
+                    self.backend
+                        .write(&file, &vector_tree::encode_vector_tree(tree))?;
+                }
+                self.vector_trees_written
+                    .lock()
+                    .unwrap()
+                    .insert(column.name.clone(), Arc::clone(tree));
+            }
             metas.push(meta);
         }
         Ok(metas)
@@ -1692,15 +1738,19 @@ impl SegmentWriter {
     /// is seeded from them and repaired by LIRE when they cover enough of
     /// the column (see [`Self::seed_vector_postings`]); otherwise it is
     /// clustered from scratch. A seeded column whose staleness signals
+    /// cross `trigger` is clustered from scratch after all (#464). With a
+    /// tree `plan` the postings are keyed by namespace leaf instead, and
+    /// the tree with one leaf id per posting is returned.
     /// cross `trigger` is clustered from scratch after all (#464).
     fn encode_vector_column(
         column: &[(u32, Vec<f32>)],
         seeds: Option<&Vec<SeedGroup>>,
+        plan: Option<&VectorTreePlan>,
         quantization: VectorQuantization,
         write_version: u32,
         trigger: VectorRebuildTrigger,
         profile_compaction: bool,
-    ) -> Result<(Vec<u8>, Vec<u8>, VectorIndexBuild), KoshaError> {
+    ) -> Result<EncodedVectorColumn, KoshaError> {
         let dim = column[0].1.len();
         // Unit-norm (write version 3, on-disk header version 2): normalize
         // once here so the read path can score with a bare dot product.
@@ -1724,7 +1774,15 @@ impl SegmentWriter {
             column
         };
         let config = vector_cluster_config(dim);
+        let aligned = match plan {
+            Some(VectorTreePlan {
+                tree: Some(tree),
+                rebalance,
+            }) if unit_norm => aligned_postings(vectors, seeds, tree, *rebalance, &config),
+            _ => None,
+        };
         let seeded = match seeds {
+            _ if aligned.is_some() => None,
             Some(seeds) if !seeds.is_empty() => seed_cluster_index(vectors, seeds, config.clone()),
             _ => None,
         };
@@ -1739,8 +1797,13 @@ impl SegmentWriter {
                 KoshaError::CorruptSegment(format!("failed to build vector index: {e}"))
             })
         };
-        let (mut postings, mut build) = match seeded {
-            Some((index, mut build)) => {
+        let (aligned_parts, mut tree_leaves) = match aligned {
+            Some(a) => (Some((a.postings, a.build)), Some((a.tree, a.leaves))),
+            None => (None, None),
+        };
+        let (mut postings, mut build) = match (aligned_parts, seeded) {
+            (Some(parts), _) => parts,
+            (None, Some((index, mut build))) => {
                 let postings = index.snapshot();
                 build.measure_staleness(&postings, vectors.len());
                 match trigger.evaluate(&build) {
@@ -1757,7 +1820,7 @@ impl SegmentWriter {
                     }
                 }
             }
-            None => {
+            (None, None) => {
                 let postings = build_from_scratch(config)?.snapshot();
                 let fresh = radius_profile(&postings, vectors.len());
                 let build = VectorIndexBuild {
@@ -1769,6 +1832,21 @@ impl SegmentWriter {
                 (postings, build)
             }
         };
+        if tree_leaves.is_none()
+            && unit_norm
+            && plan.is_some_and(|p| p.tree.is_none())
+            && !postings.is_empty()
+        {
+            // Bootstrap: this column's postings become version 1's leaves.
+            let leaves = postings
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (i as u32, p.centroid.clone()))
+                .collect();
+            if let Ok(tree) = VectorTree::from_leaves(dim, TreeConfig::default(), leaves, 1) {
+                tree_leaves = Some((Arc::new(tree), (0..postings.len() as u32).collect()));
+            }
+        }
         build.postings = postings.len();
         build.imbalance_factor = kosha_vector_spfresh::posting_imbalance_factor(
             postings.iter().map(|p| p.entries.len()),
@@ -1812,7 +1890,7 @@ impl SegmentWriter {
                 idx.len() + offsets.len(),
             ));
         }
-        Ok((idx, offsets, build))
+        Ok((idx, offsets, build, tree_leaves))
     }
 
     fn write_footer(
@@ -1862,6 +1940,101 @@ impl SegmentWriter {
         self.backend.write("footer.json", json.as_bytes())?;
         Ok(footer)
     }
+}
+
+/// `(vector.idx, vector.offsets, how it was built, the tree and one leaf id
+/// per posting when the column is tree-aligned)`.
+type EncodedVectorColumn = (
+    Vec<u8>,
+    Vec<u8>,
+    VectorIndexBuild,
+    Option<(Arc<VectorTree>, Vec<u32>)>,
+);
+
+/// A tree-aligned column's postings, before encoding.
+struct AlignedColumn {
+    postings: Vec<kosha_vector_spfresh::PostingSnapshot>,
+    leaves: Vec<u32>,
+    tree: Arc<VectorTree>,
+    build: VectorIndexBuild,
+}
+
+/// Postings keyed by namespace leaf (see [`VectorTreePlan`]). A flush (no
+/// seeds) assigns every vector; a compaction regroups its seeds by the leaf
+/// they were stored under and assigns what no aligned seed covers.
+/// `None` when the tree does not fit the column (dimension, no leaves):
+/// the column is clustered as usual.
+fn aligned_postings(
+    vectors: &[(u32, Vec<f32>)],
+    seeds: Option<&Vec<SeedGroup>>,
+    tree: &Arc<VectorTree>,
+    rebalance: bool,
+    config: &kosha_vector_spfresh::ClusterIndexConfig,
+) -> Option<AlignedColumn> {
+    let dim = vectors.first()?.1.len();
+    if tree.dim() != dim || tree.leaf_count() == 0 {
+        return None;
+    }
+    let (keyed, tree, build) = match seeds.filter(|s| !s.is_empty()) {
+        None => (
+            tree.assign_postings(vectors.to_vec()),
+            Arc::clone(tree),
+            VectorIndexBuild::default(),
+        ),
+        Some(groups) => {
+            let position =
+                |doc_seq: u32| vectors.binary_search_by_key(&doc_seq, |(id, _)| *id).ok();
+            let mut covered = vec![false; vectors.len()];
+            let mut inputs: Vec<kosha_vector_spfresh::hierarchy::LeafGroup> = Vec::new();
+            let mut loose = Vec::new();
+            for seed in groups.iter().flat_map(|g| &g.postings) {
+                let mut members = Vec::with_capacity(seed.doc_seqs.len());
+                for &doc_seq in &seed.doc_seqs {
+                    if let Some(i) = position(doc_seq) {
+                        if !std::mem::replace(&mut covered[i], true) {
+                            members.push(vectors[i].clone());
+                        }
+                    }
+                }
+                match seed.leaf {
+                    Some(leaf) if !members.is_empty() => inputs.push((leaf, members)),
+                    _ => loose.extend(members),
+                }
+            }
+            loose.extend(
+                (0..vectors.len())
+                    .filter(|&i| !covered[i])
+                    .map(|i| vectors[i].clone()),
+            );
+            let inserted = loose.len();
+            for (leaf, p) in tree.assign_postings(loose) {
+                inputs.push((leaf, p.entries));
+            }
+            let mut next = (**tree).clone();
+            let (keyed, delta) =
+                compact_aligned(&mut next, inputs, config.clone(), rebalance).ok()?;
+            let build = VectorIndexBuild {
+                lire: true,
+                inserted_vectors: inserted,
+                postings_split: delta.splits,
+                postings_merged: delta.merges,
+                ..VectorIndexBuild::default()
+            };
+            (keyed, Arc::new(next), build)
+        }
+    };
+    let (leaves, postings): (Vec<u32>, Vec<_>) = keyed.into_iter().unzip();
+    let profile = radius_profile(&postings, vectors.len());
+    Some(AlignedColumn {
+        build: VectorIndexBuild {
+            radius_p50: profile.p50,
+            radius_p90: profile.p90,
+            ..build
+        },
+        postings,
+        leaves,
+        tree,
+    })
 }
 
 /// One vector field's buffered values in a [`SegmentWriter`] (#204).
@@ -1955,6 +2128,24 @@ pub struct VectorSeedPosting {
     /// Non-zero: the centroid is recomputed from the survivors. The sum
     /// over a column's seeds is its tombstone ratio's numerator (#464).
     pub dropped: usize,
+    /// The namespace leaf the input stored this posting under
+    /// (`vector.leaves`), when its column was tree-aligned.
+    pub leaf: Option<u32>,
+}
+
+/// How a column uses the namespace vector tree
+/// (`kosha_vector_spfresh::hierarchy`): a flush assigns each vector to the
+/// leaf the tree routes it to; a compaction regroups its inputs' postings by
+/// leaf and, with `rebalance`, lets LIRE split and merge leaves. Postings
+/// are keyed by leaf id in a `vector.leaves` sidecar.
+#[derive(Debug, Clone)]
+pub struct VectorTreePlan {
+    /// The namespace's current tree. `None`: the column is clustered as
+    /// usual and its postings become the leaves of tree version 1.
+    pub tree: Option<Arc<VectorTree>>,
+    /// Only for a compaction holding most of the namespace: leaf sizes in
+    /// a partial one say nothing about the leaf as a whole.
+    pub rebalance: bool,
 }
 
 /// One compaction input's seeds for a column, with the radius reference
@@ -2935,6 +3126,10 @@ pub struct KnnVectorColumn {
     /// segment, may have one (only the idx header tells, see
     /// [`vector_file_needs_offsets`]).
     pub offsets_file: Option<String>,
+    /// Its `vector.leaves` sidecar, when the column is tree-aligned.
+    pub leaves_file: Option<String>,
+    /// The namespace tree the segment carries, if any.
+    pub tree_file: Option<String>,
     /// The single unnamed index of a segment written before vector
     /// columns existed.
     pub legacy: bool,
@@ -2953,12 +3148,16 @@ pub fn knn_vector_columns(footer: Option<&Footer>, field: &str) -> Vec<KnnVector
             .map(|meta| KnnVectorColumn {
                 idx_file: meta.idx_file(),
                 offsets_file: meta.offsets.then(|| meta.offsets_file()),
+                leaves_file: meta.leaves_file(),
+                tree_file: meta.tree_file(),
                 legacy: false,
             })
             .collect(),
         None => vec![KnnVectorColumn {
             idx_file: VECTOR_IDX_FILE.to_string(),
             offsets_file: Some("vector.offsets".to_string()),
+            leaves_file: None,
+            tree_file: None,
             legacy: true,
         }],
     }
@@ -3036,6 +3235,14 @@ pub fn knn_vector_files(segment_dir: &Path, field: &str) -> Vec<(String, bool)> 
                 !column.legacy || vector_file_needs_offsets(segment_dir, &column.idx_file);
             files.push((column.idx_file, true));
             files.push((offsets, required));
+            if let Some(leaves) = column.leaves_file {
+                // Optional: without it the column is read as unaligned.
+                files.push((leaves, false));
+            }
+            if let Some(tree) = column.tree_file {
+                // The namespace tree a tree-routed kNN plans with.
+                files.push((tree, false));
+            }
         } else {
             files.push((column.idx_file, true));
         }
@@ -3062,6 +3269,8 @@ pub fn vector_index_files(segment_dir: &Path) -> Vec<String> {
                 if meta.offsets {
                     files.push(meta.offsets_file());
                 }
+                files.extend(meta.leaves_file());
+                files.extend(meta.tree_file());
                 files
             })
             .collect(),
@@ -3081,12 +3290,12 @@ pub fn vector_index_files(segment_dir: &Path) -> Vec<String> {
 /// permanently incomplete.
 pub fn vector_files_present(segment_dir: &Path, footer: &Footer) -> bool {
     let present = |name: &str| segment_dir.join(name).is_file();
-    footer
-        .vector_fields
-        .iter()
-        .flatten()
-        .all(|meta| present(&meta.idx_file()) && (!meta.offsets || present(&meta.offsets_file())))
-        && (!footer.doc_vectors || present(DOC_VECTORS_FILE))
+    footer.vector_fields.iter().flatten().all(|meta| {
+        present(&meta.idx_file())
+            && (!meta.offsets || present(&meta.offsets_file()))
+            && meta.leaves_file().is_none_or(|f| present(&f))
+            && meta.tree_file().is_none_or(|f| present(&f))
+    }) && (!footer.doc_vectors || present(DOC_VECTORS_FILE))
 }
 
 /// Parses a v2 `vector.idx`'s header only — `(dim, total_count, version)`.
@@ -3788,6 +3997,7 @@ mod vector_index_v2_tests {
             centroid: vec![1.0, 0.0],
             doc_seqs,
             dropped,
+            leaf: None,
         };
         let group = |postings| SeedGroup {
             postings,
@@ -4002,8 +4212,9 @@ mod vector_index_v2_tests {
                 RABITQ_QUANTILE_VECTOR_INDEX_VERSION,
             ),
         ] {
-            let (_, old_offsets, _) = SegmentWriter::encode_vector_column(
+            let (_, old_offsets, _, _) = SegmentWriter::encode_vector_column(
                 &column,
+                None,
                 None,
                 quantization,
                 4,
@@ -4011,8 +4222,9 @@ mod vector_index_v2_tests {
                 false,
             )
             .unwrap();
-            let (idx, new_offsets, _) = SegmentWriter::encode_vector_column(
+            let (idx, new_offsets, _, _) = SegmentWriter::encode_vector_column(
                 &column,
+                None,
                 None,
                 quantization,
                 5,
@@ -11146,6 +11358,64 @@ impl SegmentReader {
             version: vi.version,
             postings,
         }))
+    }
+
+    /// `field`'s leaf id per posting and the tree version they belong to
+    /// (`vector.leaves`). `None` for a column that is not tree-aligned; a
+    /// missing, unreadable or mismatched sidecar also reads as `None`, so
+    /// the column is searched like any other.
+    pub fn vector_posting_leaves(
+        dir: &Path,
+        footer: &Footer,
+        field: &str,
+    ) -> Option<(u64, Vec<u32>)> {
+        let meta = footer
+            .vector_fields
+            .as_ref()?
+            .iter()
+            .find(|m| m.name == field)?;
+        let file = meta.leaves_file()?;
+        let decoded = fs::read(dir.join(&file))
+            .map_err(KoshaError::from)
+            .and_then(|bytes| vector_tree::decode_vector_leaves(&bytes));
+        match decoded {
+            Ok((version, leaves)) if Some(version) == meta.tree_version => Some((version, leaves)),
+            Ok((version, _)) => {
+                eprintln!(
+                    "WARN: vector tree: {} {file} is for tree version {version}, footer says \
+                     {:?}; searching the column unaligned",
+                    dir.display(),
+                    meta.tree_version
+                );
+                None
+            }
+            Err(e) => {
+                eprintln!(
+                    "WARN: vector tree: {} {file} unreadable ({e}); searching the column unaligned",
+                    dir.display()
+                );
+                None
+            }
+        }
+    }
+
+    /// The namespace vector tree `field`'s column carries (`vector.tree`),
+    /// `None` when it carries none.
+    pub fn vector_tree(
+        dir: &Path,
+        footer: &Footer,
+        field: &str,
+    ) -> Result<Option<VectorTree>, KoshaError> {
+        let Some(file) = footer
+            .vector_fields
+            .iter()
+            .flatten()
+            .find(|m| m.name == field)
+            .and_then(|m| m.tree_file())
+        else {
+            return Ok(None);
+        };
+        vector_tree::decode_vector_tree(&fs::read(dir.join(file))?).map(Some)
     }
 
     /// Reads namespace routing metadata from existing offsets sidecars,

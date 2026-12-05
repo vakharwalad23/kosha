@@ -152,6 +152,8 @@ fn single_column_segment_is_byte_identical_to_the_pre_columns_writer() {
                 embedding_model: None,
                 knn_segment_centroid: None,
                 radius_reference: None,
+                tree_version: None,
+                tree_object: false,
             }])
         );
         let expected = files(&fixture(name));
