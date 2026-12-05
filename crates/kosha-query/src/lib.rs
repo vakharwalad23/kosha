@@ -3742,6 +3742,25 @@ impl KnnMode {
     }
 }
 
+/// Leaf id per posting by (segment, field); `None` for an unaligned column.
+type KnnTreeLeavesCache = HashMap<(kosha_core::SegmentId, String), Option<Arc<Vec<u32>>>>;
+
+/// Ceiling on cached per-segment leaf lists; the cache is cleared past it.
+// ponytail: clear-all on overflow, an LRU if hit rates ever matter.
+const KNN_TREE_LEAVES_CACHE_MAX: usize = 4096;
+
+/// A kNN plan made through the namespace vector tree
+/// ([`Searcher::knn_tree_route`]).
+struct KnnTreeRoute {
+    rankings: HashMap<kosha_core::SegmentId, kosha_segment::KnnSegmentRanking>,
+    cutoff: f32,
+    budget: usize,
+    scored: usize,
+    leaves: usize,
+    fragments: usize,
+    version: u64,
+}
+
 /// Everything decided about a kNN query before any segment is scored (see
 /// [`Searcher::knn_plan`]), so every segment searches the way the plan
 /// says rather than deciding alone.
@@ -4495,6 +4514,14 @@ pub struct SearchPhaseStats {
     /// is every centroid of the segments the budget is shared between.
     /// Zero for non-kNN queries and on the per-segment fallback.
     pub knn_plan_exact_centroids: usize,
+    /// Namespace vector tree version the plan routed through
+    /// (`KOSHA_KNN_TREE_ROUTING`); `None` when the query planned without it.
+    pub knn_tree_version: Option<u64>,
+    /// Leaves the tree route chose (the probe budget in leaves).
+    pub knn_tree_leaves: usize,
+    /// Postings those leaves map to across every probed segment: what the
+    /// probe reads, one posting per (segment, leaf) pair that has members.
+    pub knn_tree_fragments: usize,
     /// Segment directories holding at least one document of the returned
     /// page, deduplicated, in page order: the segments whose doc store this
     /// search read. The server's access tracker (#213) counts these as
@@ -4656,6 +4683,10 @@ struct OpenStatsCollector {
     knn_segments: AtomicUsize,
     /// See [`SearchPhaseStats::knn_centroids_scanned`].
     knn_centroids: AtomicUsize,
+    /// See [`SearchPhaseStats::knn_tree_version`]; 0 when unused.
+    knn_tree_version: AtomicU64,
+    knn_tree_leaves: AtomicUsize,
+    knn_tree_fragments: AtomicUsize,
     /// Posting-scan phase split (#435) — see
     /// [`SearchPhaseStats::knn_read_ms`] and its neighbours.
     knn_read_nanos: AtomicU64,
@@ -4727,6 +4758,16 @@ pub struct Searcher {
     knn_segment_nprobe: usize,
     knn_namespace_centroids: bool,
     namespace_centroids: Mutex<NamespaceCentroidCache>,
+    /// Route kNN through the namespace vector tree; see
+    /// [`Searcher::with_knn_tree_routing`]. Default from
+    /// `KOSHA_KNN_TREE_ROUTING` (off).
+    knn_tree_routing: bool,
+    vector_trees: kosha_segment::vector_tree::VectorTreeCache,
+    /// Each tree-aligned segment's leaf id per posting, by (segment,
+    /// field). Segments are immutable, so entries never go stale; the map
+    /// is cleared when it outgrows [`KNN_TREE_LEAVES_CACHE_MAX`]. The lock
+    /// covers the lookup and insert only, never a file read.
+    knn_tree_leaves: Mutex<KnnTreeLeavesCache>,
     namespace_centroid_source: Option<Box<NamespaceCentroidSource>>,
     /// Leaving segments out of the kNN plan by their score floors; see
     /// [`Searcher::with_knn_segment_prune`]. Default from
@@ -4945,6 +4986,9 @@ impl Searcher {
                 .unwrap_or(0),
             knn_namespace_centroids: kosha_segment::namespace_centroids::enabled(),
             namespace_centroids: Mutex::new(NamespaceCentroidCache::default()),
+            knn_tree_routing: kosha_segment::vector_tree::knn_tree_routing_enabled(),
+            vector_trees: Default::default(),
+            knn_tree_leaves: Mutex::new(HashMap::new()),
             namespace_centroid_source: None,
             knn_segment_prune: knn_segment_prune_from_env(),
             knn_rescore_stats: knn_rescore_stats_from_env(),
@@ -5235,6 +5279,15 @@ impl Searcher {
             .into_iter()
             .map(|i| manifest.segments[i].segment_id.clone())
             .collect()
+    }
+
+    /// Route kNN through the namespace vector tree (`KOSHA_KNN_TREE_ROUTING`):
+    /// when every probed segment is tree-aligned, the tree picks the leaves
+    /// once and each segment probes the postings of those leaves, instead
+    /// of every segment's centroids being ranked under the global budget.
+    pub fn with_knn_tree_routing(mut self, on: bool) -> Self {
+        self.knn_tree_routing = on;
+        self
     }
 
     pub fn with_knn_namespace_centroids(mut self, on: bool) -> Self {
@@ -5825,6 +5878,90 @@ impl Searcher {
         outcome
     }
 
+    /// Plans a kNN through the namespace vector tree: `segments` are the
+    /// probed `(id, postings, reader)`. `None` (the caller plans as usual)
+    /// unless every one is tree-aligned and resolvable by the current tree.
+    fn knn_tree_route(
+        &self,
+        namespace: &NamespaceId,
+        manifest: &Manifest,
+        field: &str,
+        query: &[f32],
+        requested: usize,
+        segments: &[(&kosha_core::SegmentId, usize, &TrackedSegment)],
+    ) -> Option<KnnTreeRoute> {
+        let tree = self
+            .vector_trees
+            .current(manifest, &self.data_dir, namespace, field)?;
+        if tree.dim() != query.len() || tree.leaf_count() == 0 {
+            return None;
+        }
+        let mut remaps = Vec::with_capacity(segments.len());
+        for &(id, postings, reader) in segments {
+            let leaves = self.knn_tree_segment_leaves(id, field, reader)?;
+            if leaves.len() != postings {
+                return None;
+            }
+            remaps.push((id, postings, tree.remap(&leaves)?));
+        }
+        let budget = effective_knn_budget(requested, tree.leaf_count()).min(tree.leaf_count());
+        let norm = query.iter().map(|x| x * x).sum::<f32>().sqrt();
+        let unit: Vec<f32> = query
+            .iter()
+            .map(|x| x / norm.max(f32::MIN_POSITIVE))
+            .collect();
+        let routed = tree.route(&unit, budget);
+        let cutoff = routed.leaves.last().map_or(0.0, |l| l.1);
+        let mut fragments = 0;
+        let rankings = remaps
+            .into_iter()
+            .map(|(id, postings, remap)| {
+                let candidates = remap.postings_for(&routed.leaves);
+                fragments += candidates.len();
+                let ranking = kosha_segment::KnnSegmentRanking::from_candidates(
+                    postings,
+                    &candidates,
+                    cutoff,
+                    candidates.len(),
+                );
+                (id.clone(), ranking)
+            })
+            .collect();
+        Some(KnnTreeRoute {
+            rankings,
+            cutoff,
+            budget,
+            scored: routed.scored,
+            leaves: routed.leaves.len(),
+            fragments,
+            version: tree.version(),
+        })
+    }
+
+    fn knn_tree_segment_leaves(
+        &self,
+        id: &kosha_core::SegmentId,
+        field: &str,
+        reader: &TrackedSegment,
+    ) -> Option<Arc<Vec<u32>>> {
+        let key = (id.clone(), field.to_string());
+        if let Some(hit) = self.knn_tree_leaves.lock().unwrap().get(&key) {
+            return hit.clone();
+        }
+        let leaves = kosha_segment::SegmentReader::vector_posting_leaves(
+            reader.segment_dir(),
+            reader.footer(),
+            field,
+        )
+        .map(|(_, leaves)| Arc::new(leaves));
+        let mut cache = self.knn_tree_leaves.lock().unwrap();
+        if cache.len() >= KNN_TREE_LEAVES_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(key, leaves.clone());
+        leaves
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn knn_plan(
         &self,
@@ -6121,6 +6258,49 @@ impl Searcher {
                 .collect();
             RabitqDepth::new(fraction, costs, knn.vector.len())
         });
+        // `KOSHA_KNN_TREE_ROUTING` (off by default): the namespace vector tree
+        // picks the leaves once and every segment probes those leaves'
+        // postings, instead of every centroid of every segment being ranked.
+        // All probed segments must be tree-aligned, else the planner below.
+        if self.knn_tree_routing
+            && !restricted
+            && !prunable
+            && rabitq.is_none()
+            && knn.vector.iter().all(|x| x.is_finite())
+            && !probed.is_empty()
+        {
+            let segments: Option<Vec<_>> = probed
+                .iter()
+                .map(|info| Some((info.segment_id, info.centroids?, info.reader.as_deref()?)))
+                .collect();
+            if let Some(route) = segments.and_then(|segments| {
+                self.knn_tree_route(
+                    namespace,
+                    manifest,
+                    &knn.field,
+                    &knn.vector,
+                    requested,
+                    &segments,
+                )
+            }) {
+                open_stats
+                    .knn_centroids
+                    .fetch_add(route.scored, Ordering::Relaxed);
+                open_stats
+                    .knn_tree_version
+                    .store(route.version, Ordering::Relaxed);
+                open_stats
+                    .knn_tree_leaves
+                    .store(route.leaves, Ordering::Relaxed);
+                open_stats
+                    .knn_tree_fragments
+                    .store(route.fragments, Ordering::Relaxed);
+                plan.rankings = route.rankings;
+                plan.cutoff = Some((route.cutoff, route.budget));
+                plan.exact_centroids = route.scored;
+                return Ok(plan);
+            }
+        }
         // Restricted searches may refill outside the posting budget and
         // legacy columns have no stable posting ids. Keep their existing
         // planner rather than silently dropping any of their candidates.
@@ -10017,6 +10197,10 @@ impl Searcher {
         phase_stats.knn_postings_probed = open_stats.knn_postings.load(Ordering::Relaxed);
         phase_stats.knn_segments_probed = open_stats.knn_segments.load(Ordering::Relaxed);
         phase_stats.knn_centroids_scanned = open_stats.knn_centroids.load(Ordering::Relaxed);
+        phase_stats.knn_tree_version =
+            Some(open_stats.knn_tree_version.load(Ordering::Relaxed)).filter(|&v| v > 0);
+        phase_stats.knn_tree_leaves = open_stats.knn_tree_leaves.load(Ordering::Relaxed);
+        phase_stats.knn_tree_fragments = open_stats.knn_tree_fragments.load(Ordering::Relaxed);
         phase_stats.knn_read_ms = open_stats.knn_read_nanos.load(Ordering::Relaxed) as f64 / 1e6;
         phase_stats.knn_decode_ms =
             open_stats.knn_decode_nanos.load(Ordering::Relaxed) as f64 / 1e6;
